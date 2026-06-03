@@ -1,0 +1,319 @@
+package api
+
+import (
+	"encoding/json"
+	"eraofarcane/cards"
+	"eraofarcane/game"
+	"eraofarcane/match"
+	"eraofarcane/model"
+	"fmt"
+	"math/rand"
+	"net/http"
+)
+
+// SetupRoutes configures all HTTP routes
+func SetupRoutes(mux *http.ServeMux, rm *match.RoomManager) {
+	// API routes (registered before static file handler)
+	mux.HandleFunc("/api/cards", handleGetCards)
+	mux.HandleFunc("/api/deck/validate", handleValidateDeck)
+	mux.HandleFunc("/api/room/create", handleCreateRoom(rm))
+	mux.HandleFunc("/api/room/list", handleListRooms(rm))
+	mux.HandleFunc("/api/room/info", handleRoomInfo(rm))
+	mux.HandleFunc("/api/test-room/create", handleCreateTestRoom(rm))
+	mux.HandleFunc("/api/test-room/add-card", handleTestRoomAddCard(rm))
+	mux.HandleFunc("/api/test-room/elements", handleTestRoomElements(rm))
+	mux.HandleFunc("/api/test-room/card-state", handleTestRoomCardState(rm))
+	mux.HandleFunc("/api/test-room/state", handleTestRoomState(rm))
+
+	// WebSocket
+	mux.HandleFunc("/ws", HandleWebSocket(rm))
+
+	// Serve static files (last, as "/" catches everything)
+	mux.Handle("/", http.FileServer(http.Dir("../web")))
+}
+
+func handleGetCards(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "application/json")
+	response := make(map[string]map[string]any, len(cards.PlayableCardDB))
+	for id, card := range cards.PlayableCardDB {
+		entry := map[string]any{
+			"number":           card.Number,
+			"type":             card.Type,
+			"name":             card.Name,
+			"category":         card.Category,
+			"tag":              card.Tag,
+			"description":      card.Description,
+			"quote":            card.Quote,
+			"elements_cost":    card.ElementsCost,
+			"elements_gain":    card.ElementsGain,
+			"elements_expense": card.ElementsExpense,
+			"version_number":   card.VersionNum,
+			"version_name":     card.VersionName,
+			"attack":           card.Attack,
+			"life":             card.Life,
+			"duration":         card.Duration,
+			"power":            card.Power,
+			"spawns":           card.Spawns,
+			"output_path":      card.OutputPath,
+		}
+		for key, value := range game.CardRuleInfo(card) {
+			entry[key] = value
+		}
+		response[id] = entry
+	}
+	json.NewEncoder(w).Encode(response)
+}
+
+func handleValidateDeck(w http.ResponseWriter, r *http.Request) {
+	if r.Method != "POST" {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+
+	var req struct {
+		DeckCode string `json:"deck_code"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		jsonError(w, "invalid request body", http.StatusBadRequest)
+		return
+	}
+
+	deck, err := model.ParseDeckCode(req.DeckCode)
+	if err != nil {
+		jsonError(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+
+	if err := deck.Validate(cards.PlayableCardDB); err != nil {
+		jsonError(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+
+	// Return deck info
+	heroCard := cards.PlayableCardDB[deck.HeroID]
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode(map[string]any{
+		"valid":       true,
+		"card_pool":   cards.BaseVersionName,
+		"hero_name":   heroCard.Name,
+		"hero_id":     deck.HeroID,
+		"main_count":  len(deck.MainDeck),
+		"skill_count": len(deck.SkillPool),
+		"extra_count": len(deck.ExtraDeck),
+	})
+}
+
+func handleCreateRoom(rm *match.RoomManager) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != "POST" {
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+
+		room := rm.CreateRoom()
+		w.Header().Set("Content-Type", "application/json")
+		json.NewEncoder(w).Encode(map[string]any{
+			"room_id": room.ID,
+		})
+	}
+}
+
+func handleCreateTestRoom(rm *match.RoomManager) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != "POST" {
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+
+		room := rm.CreateTestRoom()
+		w.Header().Set("Content-Type", "application/json")
+		json.NewEncoder(w).Encode(map[string]any{
+			"room_id":   room.ID,
+			"test_mode": true,
+		})
+	}
+}
+
+type testRoomRequest struct {
+	RoomID string `json:"room_id"`
+	Player int    `json:"player"`
+}
+
+func testRoomFromRequest(rm *match.RoomManager, req testRoomRequest) (*match.Room, bool, string, int) {
+	if req.RoomID == "" {
+		return nil, false, "missing room id", http.StatusBadRequest
+	}
+	room := rm.GetRoom(req.RoomID)
+	if room == nil {
+		return nil, false, "room not found", http.StatusNotFound
+	}
+	if !room.TestMode {
+		return nil, false, "room is not a test room", http.StatusForbidden
+	}
+	if !room.IsStarted || room.Engine == nil {
+		return nil, false, "game is not started", http.StatusConflict
+	}
+	if req.Player < 0 || req.Player > 1 {
+		return nil, false, "invalid player", http.StatusBadRequest
+	}
+	return room, true, "", 0
+}
+
+func handleTestRoomAddCard(rm *match.RoomManager) http.HandlerFunc {
+	type request struct {
+		testRoomRequest
+		CardNumber string `json:"card_number"`
+		Zone       string `json:"zone"`
+		Count      int    `json:"count"`
+		Col        int    `json:"col"`
+		Row        int    `json:"row"`
+	}
+	return func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != "POST" {
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		var req request
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			jsonError(w, "invalid request body", http.StatusBadRequest)
+			return
+		}
+		room, ok, message, code := testRoomFromRequest(rm, req.testRoomRequest)
+		if !ok {
+			jsonError(w, message, code)
+			return
+		}
+		if err := room.Engine.DebugAddCardAt(req.Player, req.CardNumber, req.Zone, req.Count, req.Col, req.Row); err != nil {
+			jsonError(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		room.BroadcastState()
+		w.Header().Set("Content-Type", "application/json")
+		json.NewEncoder(w).Encode(map[string]any{"ok": true})
+	}
+}
+
+func handleTestRoomCardState(rm *match.RoomManager) http.HandlerFunc {
+	type request struct {
+		testRoomRequest
+		game.DebugCardMutation
+	}
+	return func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != "POST" {
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		var req request
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			jsonError(w, "invalid request body", http.StatusBadRequest)
+			return
+		}
+		room, ok, message, code := testRoomFromRequest(rm, req.testRoomRequest)
+		if !ok {
+			jsonError(w, message, code)
+			return
+		}
+		if err := room.Engine.DebugMutateCard(req.Player, req.DebugCardMutation); err != nil {
+			jsonError(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		room.BroadcastState()
+		w.Header().Set("Content-Type", "application/json")
+		json.NewEncoder(w).Encode(map[string]any{"ok": true})
+	}
+}
+
+func handleTestRoomState(rm *match.RoomManager) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != "GET" {
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		player := 0
+		if raw := r.URL.Query().Get("player"); raw != "" {
+			if _, err := fmt.Sscanf(raw, "%d", &player); err != nil {
+				jsonError(w, "invalid player", http.StatusBadRequest)
+				return
+			}
+		}
+		req := testRoomRequest{RoomID: r.URL.Query().Get("room_id"), Player: player}
+		room, ok, message, code := testRoomFromRequest(rm, req)
+		if !ok {
+			jsonError(w, message, code)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		json.NewEncoder(w).Encode(room.Engine.GetStateForPlayer(player))
+	}
+}
+
+func handleTestRoomElements(rm *match.RoomManager) http.HandlerFunc {
+	type request struct {
+		testRoomRequest
+		Elements map[string]int `json:"elements"`
+		Mode     string         `json:"mode"`
+	}
+	return func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != "POST" {
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		var req request
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			jsonError(w, "invalid request body", http.StatusBadRequest)
+			return
+		}
+		room, ok, message, code := testRoomFromRequest(rm, req.testRoomRequest)
+		if !ok {
+			jsonError(w, message, code)
+			return
+		}
+		if err := room.Engine.DebugUpdateElements(req.Player, req.Elements, req.Mode); err != nil {
+			jsonError(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		room.BroadcastState()
+		w.Header().Set("Content-Type", "application/json")
+		json.NewEncoder(w).Encode(map[string]any{"ok": true})
+	}
+}
+
+func handleListRooms(rm *match.RoomManager) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		rooms := rm.ListRooms()
+		result := make([]map[string]any, 0, len(rooms))
+		for _, room := range rooms {
+			result = append(result, room.RoomInfo())
+		}
+		w.Header().Set("Content-Type", "application/json")
+		json.NewEncoder(w).Encode(result)
+	}
+}
+
+func handleRoomInfo(rm *match.RoomManager) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		roomID := r.URL.Query().Get("id")
+		if roomID == "" {
+			jsonError(w, "missing room id", http.StatusBadRequest)
+			return
+		}
+		room := rm.GetRoom(roomID)
+		if room == nil {
+			jsonError(w, "room not found", http.StatusNotFound)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		json.NewEncoder(w).Encode(room.RoomInfo())
+	}
+}
+
+func jsonError(w http.ResponseWriter, message string, code int) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(code)
+	json.NewEncoder(w).Encode(map[string]string{"error": message})
+}
+
+// GeneratePlayerID generates a random player ID
+func GeneratePlayerID() string {
+	return fmt.Sprintf("p_%d", rand.Intn(1000000))
+}

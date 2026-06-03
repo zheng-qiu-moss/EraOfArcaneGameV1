@@ -1,0 +1,2440 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>奥术纪元 — 对战</title>
+    <script src="https://unpkg.com/vue@3/dist/vue.global.js"></script>
+    <link rel="stylesheet" href="css/game.css?v=20260515-readable-cards">
+</head>
+<body>
+    <div id="app">
+
+        <!-- ═══ CONNECTION OVERLAY ═══ -->
+        <div v-if="!connected" class="overlay">
+            <div class="overlay-content">
+                <h2>{{ connectionStatus }}</h2>
+                <div v-if="error" class="error-msg">{{ error }}</div>
+                <a href="/" class="btn btn-primary" style="margin-top:16px;display:inline-block;text-decoration:none">返回大厅</a>
+            </div>
+        </div>
+
+        <div v-if="connected && !gameState" class="overlay">
+            <div class="overlay-content">
+                <h2>等待对手加入...</h2>
+                <div>房间 #{{ roomID }}</div>
+                <a href="/" class="btn btn-primary" style="margin-top:16px;display:inline-block;text-decoration:none">返回大厅</a>
+            </div>
+        </div>
+
+        <!-- ═══ GAME OVER OVERLAY ═══ -->
+        <div v-if="gameState && gameState.phase === 'game_over'" class="overlay">
+            <div class="overlay-content">
+                <h2 v-if="gameState.winner === mySlot" class="win">胜 利</h2>
+                <h2 v-else class="lose">战 败</h2>
+                <a href="/" class="btn btn-primary" style="margin-top:16px;display:inline-block;text-decoration:none">返回大厅</a>
+            </div>
+        </div>
+
+        <!-- ═══ MULLIGAN OVERLAY ═══ -->
+        <div v-if="gameState && gameState.phase === 'mulligan' && !mulliganSubmitted" class="overlay">
+            <div class="overlay-content mulligan-panel">
+                <h2>选择初始手牌</h2>
+                <div class="mulligan-order" :class="mySlot === gameState.first_player ? 'is-first' : 'is-second'">
+                    你是{{ gameState.turn_order?.you || (mySlot === 0 ? '先手' : '后手') }}
+                </div>
+                <div class="mulligan-cards">
+                    <div v-for="card in myHand" :key="card.instance_id" class="card-mini" @mouseenter="previewCard(card)" @click="showCardDetail(card)">
+                        <img :src="getCardImage(card)" :alt="card.name" class="card-img-small">
+                        <div class="card-mini-name">{{ card.name }}</div>
+                    </div>
+                </div>
+                <div class="mulligan-actions">
+                    <button @click="mulligan(true)" class="btn btn-success">保留手牌</button>
+                    <button @click="mulligan(false)" class="btn btn-warning">全部重抽</button>
+                </div>
+            </div>
+        </div>
+
+        <!-- ═══ DEFENSE WINDOW OVERLAY ═══ -->
+        <div v-if="showDefenseWindow" class="overlay defense-overlay">
+            <div class="overlay-content defense-panel">
+                <h2>对手施放法术！</h2>
+                <div v-if="gameState.pending_spell" class="spell-info">
+                    <div>法术：{{ gameState.pending_spell.skill.name }}</div>
+                    <div>进攻威力：<strong>{{ gameState.pending_spell.power }}</strong></div>
+                    <div v-if="gameState.pending_spell.boost_skills && gameState.pending_spell.boost_skills.length">
+                        强化：{{ gameState.pending_spell.boost_skills.map(skill => skill.name).join('、') }}
+                    </div>
+                </div>
+
+                <div class="defense-skills-section" v-if="availableReactionSkills.length > 0">
+                    <h3>可响应咒术</h3>
+                    <div class="defense-skill-list">
+                        <button v-for="skill in availableReactionSkills" :key="skill.instance_id"
+                                class="defense-skill-card reaction-card"
+                                @click="reactSpell(skill)">
+                            <img :src="getCardImage(skill)" class="defense-skill-img">
+                            <div class="defense-skill-info">
+                                <div class="defense-skill-name">{{ skill.name }}</div>
+                                <div class="defense-skill-power">费用 {{ costLabel(skillUseCost(skill)) }}</div>
+                            </div>
+                        </button>
+                    </div>
+                </div>
+
+                <div class="defense-skills-section" v-if="defenseOverexertUnits.length > 0">
+                    <h3>选择透支单位支付防御费用</h3>
+                    <div class="defense-skill-list">
+                        <button v-for="unit in defenseOverexertUnits" :key="unit.instance_id"
+                                class="defense-skill-card overexert-card"
+                                :class="{ selected: defenseOverexertSelected.includes(unit.instance_id) }"
+                                @click="toggleDefenseOverexert(unit)">
+                            <img :src="getCardImage(unit)" class="defense-skill-img">
+                            <div class="defense-skill-info">
+                                <div class="defense-skill-name">{{ unit.name }}</div>
+                                <div class="defense-skill-power">{{ costLabel(unit.elements_gain) }}</div>
+                            </div>
+                        </button>
+                    </div>
+                    <div class="defense-note">透支只支付本次防御费用，不保存多余负载，也不会触发“消耗”效果。</div>
+                </div>
+
+                <!-- Available defense skills -->
+                <div class="defense-skills-section" v-if="availableDefenseSkills.length > 0">
+                    <h3>选择防御技能</h3>
+                    <div class="defense-skill-list">
+                        <div v-for="skill in availableDefenseSkills" :key="skill.instance_id"
+                             class="defense-skill-card"
+                             :class="{ selected: defenseSelected.includes(skill.instance_id) }"
+                             @click="toggleDefenseSkill(skill)">
+                            <img :src="getCardImage(skill)" class="defense-skill-img">
+                            <div class="defense-skill-info">
+                                <div class="defense-skill-name">{{ skill.name }}</div>
+                                <div class="defense-skill-power">威力 {{ skill.power >= 0 ? skill.power : 0 }}</div>
+                            </div>
+                        </div>
+                    </div>
+                </div>
+
+                <!-- Boost skills -->
+                <div class="defense-skills-section" v-if="availableBoostSkills.length > 0">
+                    <h3>强化技能（可选）</h3>
+                    <div class="defense-skill-list">
+                        <div v-for="skill in availableBoostSkills" :key="skill.instance_id"
+                             class="defense-skill-card boost"
+                             :class="{ selected: defenseBoostSelected.includes(skill.instance_id) }"
+                             @click="toggleDefenseBoost(skill)">
+                            <img :src="getCardImage(skill)" class="defense-skill-img">
+                            <div class="defense-skill-info">
+                                <div class="defense-skill-name">{{ skill.name }}</div>
+                                <div class="defense-skill-power">+威力 {{ skill.power >= 0 ? skill.power : 0 }}</div>
+                            </div>
+                        </div>
+                    </div>
+                </div>
+
+                <!-- Power comparison -->
+                <div class="power-comparison" v-if="defenseSelected.length > 0">
+                    <span>防御威力：<strong>{{ totalDefensePower }}</strong></span>
+                    <span>费用：<strong>{{ costLabel(totalDefenseCost) }}</strong></span>
+                    <span>可用：<strong>{{ costLabel(defenseAvailableElements) }}</strong></span>
+                    <span :class="totalDefensePower >= gameState.pending_spell.power ? 'power-win' : 'power-lose'">
+                        {{ totalDefensePower >= gameState.pending_spell.power ? '防御成功' : '威力不足' }}
+                    </span>
+                </div>
+
+                <div class="defense-actions">
+                    <button @click="submitDefend()" class="btn btn-success" :disabled="!canSubmitDefense">确认防御</button>
+                    <button @click="noDefend()" class="btn btn-danger">不防御</button>
+                </div>
+            </div>
+        </div>
+
+        <!-- ═══ PENDING ACTION MODAL ═══ -->
+        <div v-if="showPendingAction" class="overlay pending-action-overlay">
+            <div class="overlay-content pending-action-panel">
+                <h2>{{ pendingAction.prompt }}</h2>
+                <div class="pending-candidates">
+                    <div v-for="candidate in pendingOrderedCandidates()" :key="candidate.instance_id"
+                         class="pending-card"
+                         :class="{ selected: pendingSelected.includes(candidate.instance_id), disabled: candidate.can_select === false, bottom: isPendingBottom(candidate.instance_id) }"
+                         @click="togglePendingSelect(candidate)">
+                        <img v-if="candidate.number" :src="getCardImage(candidate)" class="pending-card-img">
+                        <div v-else class="pending-position-tile">{{ candidate.name }}</div>
+                        <div class="pending-card-name">{{ candidate.name }}</div>
+                        <div class="pending-card-side">
+                            <span v-if="candidate.side">{{ candidate.side === 'own' ? '己方' : '敌方' }}</span>
+                            <span v-if="candidate.zone"> · {{ zoneLabel(candidate.zone) }}</span>
+                        </div>
+                        <div v-if="isWaterDivinationPending()" class="pending-card-tools">
+                            <button class="mini-btn" @click.stop="movePendingCandidate(candidate.instance_id, -1)">上移</button>
+                            <button class="mini-btn" @click.stop="movePendingCandidate(candidate.instance_id, 1)">下移</button>
+                            <button class="mini-btn" @click.stop="togglePendingBottom(candidate.instance_id)">
+                                {{ isPendingBottom(candidate.instance_id) ? '放顶' : '放底' }}
+                            </button>
+                            <span v-if="candidate.can_select === false" class="pending-card-note">不可检索</span>
+                            <span v-else-if="pendingSelected.includes(candidate.instance_id)" class="pending-card-note">检索</span>
+                            <span v-else class="pending-card-note">{{ isPendingBottom(candidate.instance_id) ? '牌底' : '牌顶' }}</span>
+                        </div>
+                    </div>
+                </div>
+                <div class="pending-info">
+                    已选 {{ pendingSelected.length }} / {{ pendingAction.min_select }}–{{ pendingAction.max_select }}
+                </div>
+                <div v-if="isCounterPending()" class="defense-skills-section">
+                    <h3>发动费用 {{ costLabel(pendingAction.cost || {}) }}</h3>
+                    <div class="defense-skill-list" v-if="pendingOverexertUnits.length > 0">
+                        <button v-for="unit in pendingOverexertUnits" :key="unit.instance_id"
+                                class="defense-skill-card overexert-card"
+                                :class="{ selected: pendingOverexertSelected.includes(unit.instance_id) }"
+                                @click="togglePendingOverexert(unit)">
+                            <img :src="getCardImage(unit)" class="defense-skill-img">
+                            <div class="defense-skill-info">
+                                <div class="defense-skill-name">{{ unit.name }}</div>
+                                <div class="defense-skill-power">{{ costLabel(unit.elements_gain) }}</div>
+                            </div>
+                        </button>
+                    </div>
+                </div>
+                <div class="pending-actions">
+                    <button @click="submitPendingAction()" class="btn btn-success"
+                            :disabled="pendingSelected.length < pendingAction.min_select || pendingSelected.length > pendingAction.max_select">
+                        确认
+                    </button>
+                </div>
+            </div>
+        </div>
+
+        <!-- ═══ SUMMON DEVOUR MODAL ═══ -->
+        <div v-if="devourRequest" class="overlay pending-action-overlay">
+            <div class="overlay-content pending-action-panel">
+                <h2>选择吞噬对象</h2>
+                <div class="payment-title">{{ devourRequest.card.name }}</div>
+                <div class="payment-cost">需求：{{ costLabel(devourRequest.requirement) }} 负载</div>
+                <div class="pending-candidates">
+                    <div v-for="candidate in devourCandidates(devourRequest.card)" :key="candidate.instance_id"
+                         class="pending-card"
+                         :class="{ selected: devourSelection.includes(candidate.instance_id) }"
+                         @click="toggleDevourSelection(candidate)">
+                        <img :src="getCardImage(candidate)" class="pending-card-img">
+                        <div class="pending-card-name">{{ candidate.name }}</div>
+                        <div class="pending-card-side">负载 {{ costLabel(candidate.elements_gain) }}</div>
+                    </div>
+                </div>
+                <div class="pending-info">
+                    已选负载：{{ costLabel(devourSelectedLoad) }} / 需求 {{ costLabel(devourRequest.requirement) }}
+                </div>
+                <div class="pending-actions">
+                    <button @click="confirmDevourSelection()" class="btn btn-success" :disabled="!devourSelectionMeetsRequirement">确认</button>
+                    <button @click="cancelDevourSelection()" class="btn btn-danger">取消</button>
+                </div>
+            </div>
+        </div>
+
+        <!-- ═══ PAYMENT CHOICE MODAL ═══ -->
+        <div v-if="paymentRequest" class="overlay payment-overlay">
+            <div class="overlay-content payment-panel">
+                <h2>选择支付元素</h2>
+                <div class="payment-title">{{ paymentRequest.title }}</div>
+                <div class="payment-cost">费用：{{ costLabel(paymentRequest.cost) }}</div>
+                <div class="payment-options">
+                    <button v-for="elem in paymentElements()" :key="elem"
+                            class="payment-token"
+                            :disabled="!canAddPayment(elem)"
+                            @click="addPayment(elem)">
+                        <img :src="getElementIcon(elem)" :alt="elemFull(elem)" class="payment-icon">
+                        <span>{{ elemFull(elem) }}</span>
+                        <strong>{{ paymentSelection[elem] || 0 }}</strong>
+                        <small>/ {{ myState.elements?.[elem] || 0 }}</small>
+                    </button>
+                </div>
+                <div class="payment-summary">
+                    已选 {{ selectedPaymentTotal() }} / {{ totalCost(paymentRequest.cost) }}
+                </div>
+                <div class="payment-remaining" :class="{ ready: isPaymentSelectionValid() }">
+                    {{ paymentRemainingText() }}
+                </div>
+                <div class="pending-actions">
+                    <button @click="confirmPayment()" class="btn btn-success" :disabled="!isPaymentSelectionValid()">确认支付</button>
+                    <button @click="cancelPayment()" class="btn btn-danger">取消</button>
+                </div>
+            </div>
+        </div>
+
+        <!-- ═══ CONTEXT MENU ═══ -->
+        <div v-if="contextMenu.show" class="context-menu" :style="{ left: contextMenu.x + 'px', top: contextMenu.y + 'px' }" @click.stop>
+            <div class="context-menu-item" @click="contextMenuAction('detail')">
+                <span class="icon">👁</span> 查看详情
+            </div>
+            <div class="context-menu-item" v-if="contextMenu.source === 'skill_pool'" @click="contextMenuAction('learn')">
+                <span class="icon">📖</span> 学习技能
+            </div>
+            <div class="context-menu-item" v-if="contextMenu.source === 'hand' && contextMenu.card && contextMenu.card.type === '道具' && !contextMenu.card.is_terrain" @click="contextMenuAction('use')">
+                <span class="icon">⚡</span> 使用/装备
+            </div>
+            <div class="context-menu-item" v-if="contextMenu.source === 'hand' && contextMenu.card && contextMenu.card.type === '伙伴'" @click="contextMenuAction('use')">
+                <span class="icon">🎴</span> 选择召唤位置
+            </div>
+        </div>
+        <div v-if="contextMenu.show" class="context-menu-backdrop" @click="hideContextMenu"></div>
+
+        <!-- ═══ CARD DETAIL MODAL ═══ -->
+        <div v-if="detailCard" class="overlay" @click.self="detailCard = null">
+            <div class="card-detail-modal">
+                <img :src="getCardImage(detailCard)" :alt="detailCard.name" class="card-img-large">
+                <div class="card-detail-info">
+                    <h3>{{ detailCard.name }}</h3>
+                    <div class="card-type">{{ detailCard.type }}<template v-if="detailCard.category && detailCard.category !== '无'"> · {{ detailCard.category }}</template></div>
+                    <div v-if="detailCard.tag" class="card-tag">{{ detailCard.tag }}</div>
+                    <div class="card-stats">
+                        <span v-if="detailCard.life >= 0" style="color:var(--emerald)">生命 {{ detailCard.current_life ?? detailCard.life }}</span>
+                        <span v-if="detailCard.attack >= 0" style="color:var(--crimson)">攻击 {{ detailCard.current_attack ?? detailCard.attack }}</span>
+                        <span v-if="detailCard.power >= 0" style="color:var(--elem-arcane)">威力 {{ detailCard.power }}</span>
+                    </div>
+                    <div v-if="hasCost(detailCard)" class="card-cost">
+                        {{ entryCostLabel(detailCard) }}：<span class="element-list" v-html="costHTML(playCost(detailCard))"></span>
+                    </div>
+                    <div v-if="hasUseCost(detailCard)" class="card-cost">
+                        使用费用：<span class="element-list" v-html="costHTML(detailCard.elements_expense)"></span>
+                    </div>
+                    <div v-if="hasGain(detailCard)" class="card-gain">
+                        负载：<span class="element-list" v-html="costHTML(detailCard.elements_gain)"></span>
+                    </div>
+                    <div v-if="detailCard.bound_skills && detailCard.bound_skills.length" class="bound-skill-list">
+                        <div class="bound-skill-title">绑定技能</div>
+                        <button v-for="skill in detailCard.bound_skills" :key="skill.instance_id"
+                                class="bound-skill-chip"
+                                @mouseenter="previewCard(skill)"
+                                @click.stop="showCardDetail(skill)">
+                            {{ skill.name }}
+                        </button>
+                        <button v-for="skill in detailCard.bound_skills" :key="skill.instance_id + '_use'"
+                                class="bound-skill-chip use"
+                                :disabled="!canCastSkill(skill)"
+                                @click.stop="canCastSkill(skill) && (selectSkillToCast(skill), detailCard = null)">
+                            使用 {{ skill.name }}
+                        </button>
+                    </div>
+                    <div class="card-desc">{{ detailCard.description }}</div>
+                </div>
+                <button @click="detailCard = null" class="close-btn">✕</button>
+            </div>
+        </div>
+
+        <!-- ═══ SKILL REPLACEMENT MODAL ═══ -->
+        <div v-if="skillReplaceRequest" class="overlay pending-action-overlay">
+            <div class="overlay-content pending-action-panel">
+                <h2>选择要替代的技能</h2>
+                <div class="payment-title">{{ skillReplaceRequest.card.name }}</div>
+                <div class="pending-candidates">
+                    <div v-for="skill in replaceableSkills" :key="skill.instance_id"
+                         class="pending-card"
+                         :class="{ selected: skillReplaceRequest.replaceId === skill.instance_id }"
+                         @click="skillReplaceRequest.replaceId = skill.instance_id">
+                        <img :src="getCardImage(skill)" class="pending-card-img">
+                        <div class="pending-card-name">{{ skill.name }}</div>
+                        <div class="pending-card-side">竖置技能</div>
+                    </div>
+                </div>
+                <div class="pending-actions">
+                    <button @click="confirmSkillReplacement()" class="btn btn-success" :disabled="!skillReplaceRequest.replaceId">确认替代</button>
+                    <button @click="skillReplaceRequest = null" class="btn btn-danger">取消</button>
+                </div>
+            </div>
+        </div>
+
+        <!-- ═══ PILE VIEW MODAL ═══ -->
+        <div v-if="pileView" class="overlay" @click.self="closePileView">
+            <div class="pile-modal">
+                <div class="pile-modal-header">
+                    <div>
+                        <div class="pile-owner">{{ pileView.ownerName }}</div>
+                        <h3>{{ pileView.title }}</h3>
+                    </div>
+                    <button @click="closePileView" class="close-btn">✕</button>
+                </div>
+                <div v-if="pileView.zone === 'deck'" class="pile-note">剩余卡组只显示种类与数量，不显示抽牌顺序。</div>
+                <div v-if="pileView.cards.length" class="pile-list">
+                    <div v-for="card in pileView.cards" :key="card.number || card.name" class="pile-entry"
+                         @mouseenter="previewCard(card)"
+                         @click="showCardDetail(card)">
+                        <img :src="getCardImage(card)" :alt="card.name">
+                        <div class="pile-entry-main">
+                            <div class="pile-entry-name">{{ card.name }}</div>
+                            <div class="pile-entry-meta">
+                                {{ card.type || '卡牌' }}
+                                <template v-if="card.category && card.category !== '无'"> · {{ elemFull(card.category) }}</template>
+                            </div>
+                        </div>
+                        <div class="pile-entry-count">×{{ card.count || 1 }}</div>
+                    </div>
+                </div>
+                <div v-else class="pile-empty">暂无卡牌</div>
+            </div>
+        </div>
+
+        <!-- ═══════════════════════════════════════ -->
+        <!-- ═══       MAIN GAME LAYOUT         ═══ -->
+        <!-- ═══════════════════════════════════════ -->
+        <div v-if="connected && gameState" class="game-layout">
+
+            <!-- ── LEFT SIDEBAR ── -->
+            <div class="sidebar-left">
+
+                <!-- Opponent Panel -->
+                <div class="player-panel is-opponent">
+                    <div class="panel-header">
+                        <span class="name opp">{{ opponent.player_name || '对手' }}</span>
+                        <span v-if="!isMyTurn" class="turn-badge waiting">当前回合</span>
+                    </div>
+                    <div class="hero-row" v-if="opponent.hero">
+                        <div class="hero-portrait" @mouseenter="previewCard(opponent.hero)" @click="showCardDetail(opponent.hero)">
+                            <img :src="getCardImage(opponent.hero)" :alt="opponent.hero.name">
+                        </div>
+                        <div>
+                            <div class="hero-hp">{{ opponent.hero.current_life }}</div>
+                            <div class="hero-hp-label">生命值</div>
+                        </div>
+                    </div>
+                    <div class="player-meta">
+                        <span>手牌 {{ opponent.hand_count || 0 }}</span>
+                        <span v-if="opponent.revealed_hand?.length">展示 {{ opponent.revealed_hand.length }}</span>
+                        <span>卡组 {{ opponent.deck_count || 0 }}</span>
+                    </div>
+                    <div v-if="opponentHandCards.length" class="revealed-hand-strip opponent-hand-strip">
+                        <div v-for="card in opponentHandCards" :key="card.key" class="revealed-card"
+                             :class="{ hidden: card.hidden }"
+                             @mouseenter="!card.hidden && previewCard(card)"
+                             @click="!card.hidden && showCardDetail(card)">
+                            <div v-if="card.hidden" class="card-back-mini"></div>
+                            <img v-else :src="getCardImage(card)" :alt="card.name">
+                            <span>{{ card.name }}</span>
+                        </div>
+                    </div>
+                    <div class="elem-grid">
+                        <div v-for="(v,k) in opponent.elements" :key="k" class="elem-item">
+                            <img :src="getElementIcon(k)" :alt="elemFull(k)" class="elem-icon">
+                            <span class="elem-name">{{ elemFull(k) }}</span>
+                            <span class="elem-count" :class="{'has-value': v > 0}">{{ v }}</span>
+                        </div>
+                    </div>
+                </div>
+
+                <hr class="sidebar-divider">
+
+                <!-- My Panel -->
+                <div class="player-panel is-active">
+                    <div class="panel-header">
+                        <span class="name">{{ myState.player_name || '你' }}</span>
+                        <span v-if="isMyTurn" class="turn-badge active">你的回合</span>
+                    </div>
+                    <div class="hero-row" v-if="myState.hero">
+                        <div class="hero-portrait" @mouseenter="previewCard(myState.hero)" @click="showCardDetail(myState.hero)">
+                            <img :src="getCardImage(myState.hero)" :alt="myState.hero.name">
+                        </div>
+                        <div>
+                            <div class="hero-hp">{{ myState.hero.current_life }}</div>
+                            <div class="hero-hp-label">生命值</div>
+                            <div class="hero-abilities" v-if="isMyTurn && gameState.phase === 'main'">
+                                <button v-if="canUsePerTurn(myState.hero)" class="action-btn ability small"
+                                        @click.stop="useAbility(myState.hero, 'per_turn')">{{ abilityLabel(myState.hero, 'per_turn') }}</button>
+                                <button v-if="canUseUltimate(myState.hero)" class="action-btn ability ultimate small"
+                                        @click.stop="useAbility(myState.hero, 'ultimate')">绝技</button>
+                            </div>
+                        </div>
+                    </div>
+                    <div class="player-meta">
+                        <span>手牌 {{ myHand.length }}</span>
+                        <span>卡组 {{ myState.deck_count || 0 }}</span>
+                    </div>
+                    <div class="elem-grid">
+                        <div v-for="(v,k) in myState.elements" :key="k" class="elem-item">
+                            <img :src="getElementIcon(k)" :alt="elemFull(k)" class="elem-icon">
+                            <span class="elem-name">{{ elemFull(k) }}</span>
+                            <span class="elem-count" :class="{'has-value': v > 0}">{{ v }}</span>
+                        </div>
+                    </div>
+                </div>
+
+                <!-- End Turn -->
+                <div class="end-turn-wrapper" v-if="isMyTurn && gameState.phase === 'main'">
+                    <button @click="endTurn" class="btn-end-turn">结束回合</button>
+                </div>
+            </div>
+
+            <!-- ── CENTER BATTLEFIELD ── -->
+            <div class="battlefield-center">
+                <div class="action-guide" :class="{ danger: showDefenseWindow, waiting: !isMyTurn && gameState.phase === 'main' }">
+                    <div class="guide-kicker">{{ guideKicker }}</div>
+                    <div class="guide-text">{{ currentHint }}</div>
+                    <button v-if="selectedHandCard || selectedAttacker || selectedSkill"
+                            class="guide-clear"
+                            @click="clearSelection">取消选择</button>
+                </div>
+                <div v-if="waitingNotice" class="waiting-notice">{{ waitingNotice }}</div>
+
+                <div class="boards-wrapper">
+                    <div class="player-board opponent-board">
+                        <div class="board-title">
+                            <span>{{ opponent.player_name || '对手' }}</span>
+                            <small>战场</small>
+                        </div>
+                        <!-- Opponent Grid (row 2 at top = back, row 0 at bottom = front) -->
+                        <div class="unit-grid board-grid">
+                        <template v-for="row in [2,1,0]">
+                            <div v-for="col in [0,1,2]" :key="'ou'+col+'_'+row"
+                                 class="unit-cell"
+                                 :class="{
+                                     occupied: getOpponentUnit(col, row),
+                                     'has-terrain': getOpponentTerrain(col, row),
+                                     'front-row': row === opponentFrontRow,
+                                     'attack-target': isAttackTarget(col, row),
+                                     'spell-target': isSpellTarget(col, row),
+                                     'spell-area-preview': isSpellAreaPreview(col, row),
+                                     'invalid-target': hasActiveTargeting && !isValidOpponentTarget(col, row)
+                                 }"
+                                 @mouseenter="hoverOpponentCell(col, row)"
+                                 @mouseleave="clearHoverOpponentCell(col, row)"
+                                 @click="handleCellClick(1 - mySlot, col, row)">
+                                <div v-if="getOpponentTerrain(col, row)" class="terrain-layer"
+                                     @mouseenter.stop="previewCard(getOpponentTerrain(col, row))"
+                                     @click.stop="showCardDetail(getOpponentTerrain(col, row))">
+                                    <img :src="getCardImage(getOpponentTerrain(col, row))" class="terrain-img">
+                                </div>
+                                <template v-if="getOpponentUnit(col, row)">
+                                    <img :src="getCardImage(getOpponentUnit(col, row))" class="unit-img"
+                                         :class="{horizontal: getOpponentUnit(col, row).is_horizontal, 'inside-terrain': getOpponentTerrain(col, row)}"
+                                         @mouseenter.stop="previewCard(getOpponentUnit(col, row))"
+                                         @click.stop="handleUnitImageClick(1 - mySlot, col, row, getOpponentUnit(col, row))">
+                                    <div class="unit-overlay">
+                                        <span class="unit-hp">{{ getOpponentUnit(col, row).current_life }}</span>
+                                        <span v-if="getOpponentUnit(col, row).current_attack > 0" class="unit-atk">{{ getOpponentUnit(col, row).current_attack }}</span>
+                                    </div>
+                                    <div class="status-badges" v-if="statusEntries(getOpponentUnit(col, row)).length">
+                                        <span v-for="s in statusEntries(getOpponentUnit(col, row))" :key="s.label" class="status-badge">{{ s.label }}</span>
+                                    </div>
+                                </template>
+                            </div>
+                        </template>
+                        </div>
+                        <div class="board-side">
+                            <div class="slot-bank">
+                                <div class="slot-lane">
+                                    <span class="slot-label">技能</span>
+                                    <div class="slots">
+                                        <div v-for="i in 5" :key="'os'+i" class="slot" :class="{occupied: opponent.skills[i-1]}"
+                                             @mouseenter="opponent.skills[i-1] && previewCard(opponent.skills[i-1])"
+                                             @click="opponent.skills[i-1] && showCardDetail(opponent.skills[i-1])">
+                                            <template v-if="opponent.skills[i-1]">
+                                                <img :src="getCardImage(opponent.skills[i-1])" class="slot-img"
+                                                     :class="{horizontal: opponent.skills[i-1].is_horizontal}">
+                                                <div class="status-badges compact" v-if="statusEntries(opponent.skills[i-1]).length">
+                                                    <span v-for="s in statusEntries(opponent.skills[i-1])" :key="s.label" class="status-badge">{{ s.label }}</span>
+                                                </div>
+                                            </template>
+                                        </div>
+                                    </div>
+                                </div>
+                                <div class="slot-lane">
+                                    <span class="slot-label">装备</span>
+                                    <div class="slots">
+                                        <div v-for="i in 5" :key="'oe'+i" class="slot" :class="{occupied: opponent.equipment[i-1]}"
+                                             @mouseenter="opponent.equipment[i-1] && !opponent.equipment[i-1].is_hidden && previewCard(opponent.equipment[i-1])"
+                                             @click="opponent.equipment[i-1] && !opponent.equipment[i-1].is_hidden && showCardDetail(opponent.equipment[i-1])">
+                                            <template v-if="opponent.equipment[i-1]">
+                                                <div v-if="opponent.equipment[i-1].is_hidden" class="card-back-mini slot-card-back"></div>
+                                                <img v-else :src="getCardImage(opponent.equipment[i-1])" class="slot-img"
+                                                     :class="{horizontal: opponent.equipment[i-1].is_horizontal}">
+                                            </template>
+                                        </div>
+                                    </div>
+                                </div>
+                            </div>
+                            <div class="pile-controls">
+                                <button class="pile-button deck locked" disabled title="对手剩余卡组内容不可见">
+                                    <span>卡组</span><strong>{{ opponent.deck_count || 0 }}</strong>
+                                </button>
+                                <button class="pile-button grave" @click="openPileView('opponent', 'graveyard')">
+                                    <span>弃牌</span><strong>{{ opponent.graveyard?.length || 0 }}</strong>
+                                </button>
+                            </div>
+                        </div>
+                    </div>
+
+                    <!-- Divider -->
+                    <div class="battlefield-divider">
+                        <span class="divider-text">
+                            回合 {{ gameState.turn_number }}
+                            <span class="turn-indicator" :class="isMyTurn ? 'my-turn' : 'opp-turn'">
+                                {{ isMyTurn ? '你的回合' : '对手回合' }}
+                            </span>
+                        </span>
+                    </div>
+
+                    <div class="player-board my-board">
+                        <div class="board-title">
+                            <span>{{ myState.player_name || '你' }}</span>
+                            <small>战场</small>
+                        </div>
+                        <!-- My Grid (row 0 = front) -->
+                        <div class="unit-grid board-grid">
+                        <template v-for="row in [0,1,2]">
+                            <div v-for="col in [0,1,2]" :key="'mu'+col+'_'+row"
+                                 class="unit-cell"
+                                 data-owner="me"
+                                 :data-col="col"
+                                 :data-row="row"
+                                 :class="{
+                                     occupied: getMyUnit(col, row),
+                                     'has-terrain': getMyTerrain(col, row),
+                                     'front-row': row === myFrontRow,
+                                     'summon-target': selectedHandCard && !getMyUnit(col, row) && canSummonAt(col, row),
+                                     'terrain-target': selectedHandCard && selectedHandCard.is_terrain && !getMyTerrain(col, row),
+                                     'spell-target': isFriendlySpellTarget(col, row),
+                                     'invalid-target': (selectedHandCard && !canUseMyCell(col, row)) || (selectedSkill && selectedSkill.allows_friendly_target && !isFriendlySpellTarget(col, row))
+                                 }"
+                                 @click="handleCellClick(mySlot, col, row)">
+                                <div v-if="getMyTerrain(col, row)" class="terrain-layer"
+                                     @mouseenter.stop="previewCard(getMyTerrain(col, row))"
+                                     @click.stop="showCardDetail(getMyTerrain(col, row))">
+                                    <img :src="getCardImage(getMyTerrain(col, row))" class="terrain-img">
+                                </div>
+                                <template v-if="getMyUnit(col, row)">
+                                    <img :src="getCardImage(getMyUnit(col, row))" class="unit-img"
+                                         :class="{horizontal: getMyUnit(col, row).is_horizontal, 'inside-terrain': getMyTerrain(col, row)}"
+                                         @mouseenter.stop="previewCard(getMyUnit(col, row))"
+                                         @click.stop="showCardDetail(getMyUnit(col, row))">
+                                    <div class="unit-overlay">
+                                        <span class="unit-hp">{{ getMyUnit(col, row).current_life }}</span>
+                                        <span v-if="getMyUnit(col, row).current_attack > 0" class="unit-atk">{{ getMyUnit(col, row).current_attack }}</span>
+                                    </div>
+                                    <div class="status-badges" v-if="statusEntries(getMyUnit(col, row)).length">
+                                        <span v-for="s in statusEntries(getMyUnit(col, row))" :key="s.label" class="status-badge">{{ s.label }}</span>
+                                    </div>
+                                    <div class="action-peek" v-if="unitActionChips(getMyUnit(col, row)).length">
+                                        <span v-for="chip in unitActionChips(getMyUnit(col, row))" :key="chip">{{ chip }}</span>
+                                    </div>
+                                    <div class="unit-actions" v-if="isMyTurn && gameState.phase === 'main'">
+                                        <button v-if="canConsumeUnit(getMyUnit(col, row))"
+                                                class="action-btn consume" @click.stop="consumeCard(getMyUnit(col, row))">消耗</button>
+                                        <button v-if="canAttackWith(getMyUnit(col, row))"
+                                                class="action-btn attack" @click.stop="selectAttacker(getMyUnit(col, row))">攻击</button>
+                                        <button v-if="canUsePerTurn(getMyUnit(col, row))"
+                                                class="action-btn ability" @click.stop="useAbility(getMyUnit(col, row), 'per_turn')">{{ abilityLabel(getMyUnit(col, row), 'per_turn') }}</button>
+                                        <button v-if="canUseUltimate(getMyUnit(col, row))"
+                                                class="action-btn ability ultimate" @click.stop="useAbility(getMyUnit(col, row), 'ultimate')">绝技</button>
+                                    </div>
+                                </template>
+                            </div>
+                        </template>
+                        </div>
+                        <div class="board-side">
+                            <div class="slot-bank">
+                                <div class="slot-lane">
+                                    <span class="slot-label">技能</span>
+                                    <div class="slots">
+                                        <div v-for="i in 5" :key="'ms'+i" class="slot"
+                                             :class="{occupied: mySkills[i-1], 'defense-only': mySkills[i-1]?.is_defense_only, 'boost-selected': selectedBoostSkills.includes(mySkills[i-1]?.instance_id), castable: canCastSkill(mySkills[i-1])}"
+                                             @mouseenter="mySkills[i-1] && previewCard(mySkills[i-1])"
+                                             @click="mySkills[i-1] && showCardDetail(mySkills[i-1])">
+                                            <template v-if="mySkills[i-1]">
+                                                <img :src="getCardImage(mySkills[i-1])" class="slot-img"
+                                                     :class="{horizontal: mySkills[i-1].is_horizontal}">
+                                                <div class="skill-badges">
+                                                    <span v-if="mySkills[i-1].is_defense_only" class="badge badge-defense">防御</span>
+                                                    <span v-if="mySkills[i-1].is_sorcery" class="badge badge-sorcery">咒术</span>
+                                                </div>
+                                                <div class="status-badges compact" v-if="statusEntries(mySkills[i-1]).length">
+                                                    <span v-for="s in statusEntries(mySkills[i-1])" :key="s.label" class="status-badge">{{ s.label }}</span>
+                                                </div>
+                                                <div v-if="canCastSkill(mySkills[i-1])" class="cast-btn"
+                                                     @click.stop="selectSkillToCast(mySkills[i-1])">施放</div>
+                                                <div v-else-if="canShowCostHint(mySkills[i-1])" class="slot-cost-hint">
+                                                    {{ missingCostText(skillUseCost(mySkills[i-1])) }}
+                                                </div>
+                                                <div v-if="selectedSkill && canBoostWith(mySkills[i-1])" class="boost-btn"
+                                                     @click.stop="toggleBoostSkill(mySkills[i-1])">
+                                                    {{ selectedBoostSkills.includes(mySkills[i-1].instance_id) ? '取消强化' : '强化' }}
+                                                </div>
+                                                <div class="action-peek slot-peek" v-if="skillActionChips(mySkills[i-1]).length">
+                                                    <span v-for="chip in skillActionChips(mySkills[i-1])" :key="chip">{{ chip }}</span>
+                                                </div>
+                                            </template>
+                                        </div>
+                                    </div>
+                                </div>
+                                <div class="slot-lane">
+                                    <span class="slot-label">装备</span>
+                                    <div class="slots">
+                                        <div v-for="i in 5" :key="'me'+i" class="slot" :class="{occupied: myEquipment[i-1]}"
+                                             @mouseenter="myEquipment[i-1] && previewCard(myEquipment[i-1])"
+                                             @click="myEquipment[i-1] && showCardDetail(myEquipment[i-1])">
+                                            <template v-if="myEquipment[i-1]">
+                                                <img :src="getCardImage(myEquipment[i-1])" class="slot-img"
+                                                     :class="{horizontal: myEquipment[i-1].is_horizontal}">
+                                                <div class="equipment-actions" v-if="isMyTurn && gameState.phase === 'main'">
+                                                    <button v-if="canConsumeUnit(myEquipment[i-1])"
+                                                            class="action-btn consume small" @click.stop="consumeCard(myEquipment[i-1])">消耗</button>
+                                                    <button v-if="canUsePerTurn(myEquipment[i-1])"
+                                                            class="action-btn ability small" @click.stop="useAbility(myEquipment[i-1], 'per_turn')">{{ abilityLabel(myEquipment[i-1], 'per_turn') }}</button>
+                                                    <button v-if="canUseUltimate(myEquipment[i-1])"
+                                                            class="action-btn ability ultimate small" @click.stop="useAbility(myEquipment[i-1], 'ultimate')">绝技</button>
+                                                </div>
+                                            </template>
+                                        </div>
+                                    </div>
+                                </div>
+                            </div>
+                            <div class="pile-controls">
+                                <button class="pile-button deck" @click="openPileView('me', 'deck')">
+                                    <span>卡组</span><strong>{{ myState.deck_count || 0 }}</strong>
+                                </button>
+                                <button class="pile-button grave" @click="openPileView('me', 'graveyard')">
+                                    <span>弃牌</span><strong>{{ myState.graveyard?.length || 0 }}</strong>
+                                </button>
+                            </div>
+                        </div>
+                    </div>
+                </div>
+            </div>
+
+            <!-- ── RIGHT SIDEBAR ── -->
+            <div class="sidebar-right">
+
+                <!-- Card Inspector -->
+                <div class="inspection-panel" :class="{ empty: !activePreviewCard }">
+                    <template v-if="activePreviewCard">
+                        <div class="inspection-topline">
+                            <span>{{ activePreviewCard.type || '卡牌' }}</span>
+                            <span v-if="activePreviewCard.category && activePreviewCard.category !== '无'" class="element-chip">
+                                <img :src="getElementIcon(activePreviewCard.category)" :alt="elemFull(activePreviewCard.category)">
+                                {{ elemFull(activePreviewCard.category) }}
+                            </span>
+                        </div>
+                        <div class="inspection-card">
+                            <img :src="getCardImage(activePreviewCard)" :alt="activePreviewCard.name">
+                        </div>
+                        <div class="inspection-info">
+                            <h3>{{ activePreviewCard.name }}</h3>
+                            <div class="inspection-stats">
+                                <span v-if="activePreviewCard.life >= 0">生命 {{ activePreviewCard.current_life ?? activePreviewCard.life }}</span>
+                                <span v-if="activePreviewCard.attack >= 0">攻击 {{ activePreviewCard.current_attack ?? activePreviewCard.attack }}</span>
+                                <span v-if="activePreviewCard.power >= 0">威力 {{ activePreviewCard.power }}</span>
+                            </div>
+                            <div v-if="hasCost(activePreviewCard)" class="inspection-line">
+                                <span>{{ entryCostLabel(activePreviewCard) }}</span>
+                                <span class="element-list" v-html="costHTML(activePreviewCard.elements_cost)"></span>
+                            </div>
+                            <div v-if="hasUseCost(activePreviewCard)" class="inspection-line">
+                                <span>使用费用</span>
+                                <span class="element-list" v-html="costHTML(activePreviewCard.elements_expense)"></span>
+                            </div>
+                            <div v-if="hasGain(activePreviewCard)" class="inspection-line">
+                                <span>负载</span>
+                                <span class="element-list" v-html="costHTML(activePreviewCard.elements_gain)"></span>
+                            </div>
+                            <div v-if="activePreviewCard.bound_skills && activePreviewCard.bound_skills.length" class="inspection-bound">
+                                <span>绑定技能</span>
+                                <button v-for="skill in activePreviewCard.bound_skills" :key="skill.instance_id"
+                                        @mouseenter="previewCard(skill)"
+                                        @click.stop="showCardDetail(skill)">
+                                    {{ skill.name }}
+                                </button>
+                                <button v-for="skill in activePreviewCard.bound_skills" :key="skill.instance_id + '_use'"
+                                        :disabled="!canCastSkill(skill)"
+                                        @click.stop="canCastSkill(skill) && selectSkillToCast(skill)">
+                                    使用
+                                </button>
+                            </div>
+                            <div v-if="statusEntries(activePreviewCard).length" class="inspection-status">
+                                <span v-for="s in statusEntries(activePreviewCard)" :key="s.label">{{ s.label }}</span>
+                            </div>
+                            <div class="inspection-desc">{{ activePreviewCard.description || '无描述' }}</div>
+                        </div>
+                    </template>
+                    <template v-else>
+                        <div class="inspection-placeholder">
+                            <div class="placeholder-title">读牌区</div>
+                            <div class="placeholder-text">悬停任意卡牌查看大图、费用、负载和完整效果。</div>
+                        </div>
+                    </template>
+                </div>
+
+                <!-- Skill Pool -->
+                <div class="skill-pool-panel" v-if="myState.skill_pool && myState.skill_pool.length">
+                    <h3>技能池 ({{ myState.skill_pool.length }})</h3>
+                    <div class="skill-pool-grid">
+                        <div v-for="card in myState.skill_pool" :key="card.instance_id" class="sp-card"
+                             :class="{ learnable: canLearnSkill(card), unaffordable: isMyTurn && gameState.phase === 'main' && !canLearnSkill(card) }"
+                             @mouseenter="previewCard(card)"
+                             @contextmenu.prevent="showCardContextMenu($event, card, 'skill_pool')"
+                             title="右键点击查看选项">
+                            <img :src="getCardImage(card)" :alt="card.name">
+                            <div class="sp-name">{{ card.name }}</div>
+                            <div class="sp-cost" v-html="costHTML(learnCost(card))"></div>
+                            <div class="sp-learn-hint">{{ canLearnSkill(card) ? '右键学习' : missingCostText(learnCost(card)) }}</div>
+                        </div>
+                    </div>
+                </div>
+
+                <!-- Test Room Tools -->
+                <div class="test-tools-panel" v-if="isTestRoom">
+                    <h3>测试工具</h3>
+                    <div class="test-tool-row">
+                        <input v-model.trim="testCardNumber" class="test-tool-input" placeholder="卡号，例如 2011002">
+                    </div>
+                    <div class="test-tool-actions">
+                        <button class="test-tool-btn" @click="testAddCard('hand')">加到手牌</button>
+                        <button class="test-tool-btn" @click="testAddCard('skill_pool')">加到技能池</button>
+                        <button class="test-tool-btn" @click="testAddCard('graveyard')">加到弃牌</button>
+                    </div>
+                    <div class="test-tool-row compact">
+                        <select v-model="testElement" class="test-tool-select">
+                            <option v-for="elem in ELEMENT_ORDER" :key="elem" :value="elem">{{ elemFull(elem) }}</option>
+                        </select>
+                        <input v-model.number="testElementAmount" class="test-tool-number" type="number" min="-20" max="99">
+                        <button class="test-tool-btn" @click="testAddElements">调整元素</button>
+                    </div>
+                    <div class="test-tool-hint">只在测试房间生效，会同步给双方客户端。</div>
+                </div>
+
+                <!-- Action Log -->
+                <div class="log-panel">
+                    <h3>操作日志</h3>
+                    <div v-for="(msg, i) in actionLog" :key="i" class="log-entry">{{ msg }}</div>
+                </div>
+            </div>
+
+            <!-- ── HAND BAR ── -->
+            <div class="hand-bar">
+                <div class="hand-label">手 牌</div>
+                <div class="hand-cards">
+                    <div v-for="card in myHand" :key="card.instance_id"
+                         class="hand-card"
+                         :data-instance-id="card.instance_id"
+                         :data-card-number="card.number"
+                         :class="{ selected: selectedHandCard === card, playable: canPlayHandCard(card), unaffordable: isMyTurn && gameState.phase === 'main' && !canPlayHandCard(card) }"
+                         @mouseenter="previewCard(card)"
+                         @click="selectHandCard(card)"
+                         @contextmenu.prevent="showCardContextMenu($event, card, 'hand')"
+                         title="右键点击查看选项">
+                        <img :src="getCardImage(card)" class="hand-card-img">
+                        <div class="hand-card-info">
+                            <div class="hand-card-name">{{ card.name }}</div>
+                            <div class="hand-card-cost" v-if="hasCost(card)">
+                                <span v-for="(v,k) in playCost(card)" :key="k" class="cost-pip" :class="'elem-' + k">
+                                    <img :src="getElementIcon(k)" :alt="elemFull(k)">
+                                    <span>{{ v }}</span>
+                                </span>
+                            </div>
+                            <div class="hand-card-hint" v-if="isMyTurn && gameState.phase === 'main' && hasCost(card)">
+                                {{ cardAvailabilityText(card) }}
+                            </div>
+                        </div>
+                    </div>
+                </div>
+            </div>
+
+        </div><!-- /game-layout -->
+    </div>
+
+    <script>
+    const { createApp, ref, computed, onMounted, onUnmounted } = Vue;
+
+    createApp({
+        setup() {
+            const connected = ref(false);
+            const connectionStatus = ref('连接中...');
+            const error = ref('');
+            let ws = null;
+
+            const gameState = ref(null);
+            const mySlot = ref(-1);
+            const mulliganSubmitted = ref(false);
+            const detailCard = ref(null);
+            const hoverCard = ref(null);
+            const selectedHandCard = ref(null);
+            const selectedAttacker = ref(null);
+            const selectedSkill = ref(null);
+            const hoveredOpponentCell = ref(null);
+            const skillReplaceRequest = ref(null);
+            const pileView = ref(null);
+            const actionLog = ref([]);
+            const isTestRoom = ref(false);
+            const testCardNumber = ref('');
+            const testElement = ref('无');
+            const testElementAmount = ref(10);
+
+            const IMAGE_BASE = 'https://yifeeeeei.github.io/ArcaneImages/';
+            const ELEMENT_ICON_BASE = 'https://yifeeeeei.github.io/ArcaneComposer/resources/placeholders/';
+
+            function getCardImage(card) {
+                if (!card || !card.output_path) return '';
+                return IMAGE_BASE + card.output_path.replace(/\\/g, '/');
+            }
+
+            const ELEM_FULL = { '火':'火焰','水':'水纹','地':'地脉','气':'大气','光':'光辉','暗':'暗影','无':'奥术','血':'生命' };
+            const ELEM_ICON = { '火':'fire','水':'water','地':'earth','气':'air','光':'light','暗':'dark','无':'none' };
+            const ELEMENT_ORDER = ['火','水','地','气','光','暗','无'];
+            function elemFull(k) { return ELEM_FULL[k] || k; }
+            function getElementIcon(k) { return `${ELEMENT_ICON_BASE}ele_${ELEM_ICON[k] || 'none'}.png`; }
+            function costHTML(cost) {
+                const entries = Object.entries(cost || {}).filter(([, v]) => Number(v) > 0);
+                if (!entries.length) return '<span class="element-free">免费</span>';
+                return entries.map(([k, v]) => {
+                    const icon = getElementIcon(k);
+                    const label = elemFull(k);
+                    return `<span class="element-token" title="${label}${v}"><img src="${icon}" alt="${label}"><b>${v}</b></span>`;
+                }).join('');
+            }
+            function hasCost(c) { return c && c.elements_cost && Object.keys(c.elements_cost).length > 0; }
+            function hasUseCost(c) { return c && c.elements_expense && Object.keys(c.elements_expense).length > 0; }
+            function hasGain(c) { return c && c.elements_gain && Object.keys(c.elements_gain).length > 0; }
+            function playCost(card) { return card?.effective_elements_cost || card?.elements_cost || {}; }
+            function learnCost(card) { return card?.effective_learn_cost || card?.elements_cost || {}; }
+            function entryCostLabel(card) {
+                if (!card) return '费用';
+                if (card.type === '技能') return '入场费用';
+                if (card.type === '伙伴') return '入场费用';
+                return '费用';
+            }
+            function costLabel(cost) {
+                const entries = Object.entries(cost || {}).filter(([, v]) => Number(v) > 0);
+                if (!entries.length) return '免费';
+                return entries.map(([k, v]) => `${elemFull(k)}${v}`).join(' ');
+            }
+
+            const params = new URLSearchParams(window.location.search);
+            const roomID = params.get('room');
+            const playerID = params.get('player_id');
+            const playerName = params.get('player_name');
+            const deckCode = params.get('deck_code');
+
+            if (!roomID || !playerID || !deckCode) {
+                error.value = '缺少参数，请从大厅进入';
+                connectionStatus.value = '连接失败';
+            }
+
+            const myState = computed(() => gameState.value ? (gameState.value.you || {}) : {});
+            const opponent = computed(() => gameState.value ? (gameState.value.opponent || {}) : {});
+            const myHand = computed(() => myState.value.hand || []);
+            const opponentHandCards = computed(() => {
+                const revealed = opponent.value.revealed_hand || [];
+                const hiddenCount = Math.max(0, Number(opponent.value.hand_count || 0) - revealed.length);
+                const hidden = Array.from({ length: hiddenCount }, (_, i) => ({
+                    key: `hidden-${i}`,
+                    name: '未知手牌',
+                    hidden: true,
+                }));
+                return [
+                    ...hidden,
+                    ...revealed.map(card => ({ ...card, key: card.instance_id, hidden: false })),
+                ];
+            });
+            const mySkills = computed(() => myState.value.skills || [null,null,null,null,null]);
+            const myEquipment = computed(() => myState.value.equipment || [null,null,null,null,null]);
+            const allMySkills = computed(() => {
+                const skills = [...mySkills.value.filter(Boolean)];
+                for (const unit of allMyFieldCards()) {
+                    for (const bound of unit.bound_skills || []) {
+                        skills.push(bound);
+                    }
+                }
+                return skills;
+            });
+            const replaceableSkills = computed(() => mySkills.value.filter(skill => skill && !skill.is_horizontal));
+            const isMyTurn = computed(() => gameState.value && gameState.value.current_turn === mySlot.value);
+
+            function getMyTerrain(col, row) { return myState.value.terrain?.[col]?.[row] || null; }
+            function getOpponentTerrain(col, row) { return opponent.value.terrain?.[col]?.[row] || null; }
+
+            const showDefenseWindow = computed(() =>
+                gameState.value && gameState.value.phase === 'defense_window' &&
+                gameState.value.pending_spell && gameState.value.pending_spell.attacker !== mySlot.value
+            );
+
+            const activePreviewCard = computed(() =>
+                hoverCard.value ||
+                selectedHandCard.value ||
+                selectedSkill.value ||
+                selectedAttacker.value ||
+                myState.value.hero ||
+                null
+            );
+
+            const myFrontRow = computed(() => {
+                if (!myState.value.units) return 0;
+                for (let r = 0; r < 3; r++)
+                    for (let c = 0; c < 3; c++)
+                        if (myState.value.units[c] && myState.value.units[c][r]) return r;
+                return -1;
+            });
+            const opponentFrontRow = computed(() => {
+                if (!opponent.value.units) return 0;
+                for (let r = 0; r < 3; r++)
+                    for (let c = 0; c < 3; c++)
+                        if (opponent.value.units[c] && opponent.value.units[c][r]) return r;
+                return -1;
+            });
+
+            function getMyUnit(col, row) { return myState.value.units?.[col]?.[row] || null; }
+            function getOpponentUnit(col, row) { return opponent.value.units?.[col]?.[row] || null; }
+            function allMyFieldCards() {
+                const cards = [];
+                if (myState.value.hero) cards.push(myState.value.hero);
+                for (let col = 0; col < 3; col++) {
+                    for (let row = 0; row < 3; row++) {
+                        const unit = getMyUnit(col, row);
+                        if (unit && unit !== myState.value.hero) cards.push(unit);
+                    }
+                }
+                for (const equipment of myEquipment.value) {
+                    if (equipment) cards.push(equipment);
+                }
+                return cards;
+            }
+            function showCardDetail(card) { detailCard.value = card; }
+            function previewCard(card) { if (card) hoverCard.value = card; }
+
+            function cloneElements(elements) {
+                const result = {};
+                for (const elem of ELEMENT_ORDER) result[elem] = Number(elements?.[elem] || 0);
+                return result;
+            }
+
+            function calculatePayment(cost) {
+                return calculatePaymentWithAvailable(myState.value.elements || {}, cost);
+            }
+
+            function calculatePaymentWithAvailable(availableSource, cost) {
+                const remaining = {};
+                for (const [elem, raw] of Object.entries(cost || {})) {
+                    const value = Number(raw) || 0;
+                    if (value > 0) remaining[elem] = (remaining[elem] || 0) + value;
+                }
+                if (!Object.keys(remaining).length) return {};
+
+                const available = cloneElements(availableSource || {});
+                const payment = {};
+                const pay = (elem, amount) => {
+                    if (amount <= 0) return;
+                    payment[elem] = (payment[elem] || 0) + amount;
+                    available[elem] = (available[elem] || 0) - amount;
+                };
+
+                for (const elem of ELEMENT_ORDER) {
+                    if (elem === '无') continue;
+                    const need = remaining[elem] || 0;
+                    const amount = Math.min(available[elem] || 0, need);
+                    pay(elem, amount);
+                    remaining[elem] = need - amount;
+                }
+
+                for (const elem of ELEMENT_ORDER) {
+                    if (elem === '无') continue;
+                    const need = remaining[elem] || 0;
+                    const amount = Math.min(available['无'] || 0, need);
+                    pay('无', amount);
+                    remaining[elem] = need - amount;
+                    if (remaining[elem] > 0) return null;
+                }
+
+                let arcaneNeed = remaining['无'] || 0;
+                const arcanePay = Math.min(available['无'] || 0, arcaneNeed);
+                pay('无', arcanePay);
+                arcaneNeed -= arcanePay;
+                for (const elem of ELEMENT_ORDER) {
+                    if (elem === '无' || arcaneNeed <= 0) continue;
+                    const amount = Math.min(available[elem] || 0, arcaneNeed);
+                    pay(elem, amount);
+                    arcaneNeed -= amount;
+                }
+                return arcaneNeed > 0 ? null : payment;
+            }
+
+            function totalCost(cost) {
+                return Object.values(cost || {}).reduce((sum, value) => sum + Number(value || 0), 0);
+            }
+
+            function isExactPaymentForCost(payment, cost) {
+                const spent = calculatePaymentWithAvailable(payment, cost);
+                if (!spent) return false;
+                for (const elem of ELEMENT_ORDER) {
+                    if (Number(spent[elem] || 0) !== Number(payment[elem] || 0)) return false;
+                }
+                return true;
+            }
+
+            function canPayCost(cost) {
+                return calculatePayment(cost) !== null;
+            }
+
+            function missingCostParts(cost) {
+                if (!cost || !Object.keys(cost).length || canPayCost(cost)) return [];
+                const remaining = {};
+                for (const [elem, raw] of Object.entries(cost || {})) {
+                    const value = Number(raw) || 0;
+                    if (value > 0) remaining[elem] = (remaining[elem] || 0) + value;
+                }
+                const available = cloneElements(myState.value.elements || {});
+                const spend = (elem, amount) => {
+                    if (amount <= 0) return;
+                    available[elem] = Math.max(0, Number(available[elem] || 0) - amount);
+                };
+
+                for (const elem of ELEMENT_ORDER) {
+                    if (elem === '无') continue;
+                    const amount = Math.min(Number(available[elem] || 0), Number(remaining[elem] || 0));
+                    spend(elem, amount);
+                    remaining[elem] = Number(remaining[elem] || 0) - amount;
+                }
+                for (const elem of ELEMENT_ORDER) {
+                    if (elem === '无') continue;
+                    const amount = Math.min(Number(available['无'] || 0), Number(remaining[elem] || 0));
+                    spend('无', amount);
+                    remaining[elem] = Number(remaining[elem] || 0) - amount;
+                }
+
+                let arcaneNeed = Number(remaining['无'] || 0);
+                const arcanePay = Math.min(Number(available['无'] || 0), arcaneNeed);
+                spend('无', arcanePay);
+                arcaneNeed -= arcanePay;
+                for (const elem of ELEMENT_ORDER) {
+                    if (elem === '无' || arcaneNeed <= 0) continue;
+                    const amount = Math.min(Number(available[elem] || 0), arcaneNeed);
+                    spend(elem, amount);
+                    arcaneNeed -= amount;
+                }
+                remaining['无'] = arcaneNeed;
+
+                return ELEMENT_ORDER
+                    .map(elem => [elem, Math.max(0, Number(remaining[elem] || 0))])
+                    .filter(([, amount]) => amount > 0)
+                    .map(([elem, amount]) => `${elemFull(elem)}${amount}`);
+            }
+
+            function missingCostText(cost) {
+                if (!cost || !Object.keys(cost).length) return '免费';
+                if (canPayCost(cost)) return '可支付';
+                const missing = missingCostParts(cost);
+                return missing.length ? `缺${missing.join(' ')}` : '元素不足';
+            }
+
+            function cardAvailabilityText(card) {
+                if (!card || !hasCost(card)) return '';
+                const cost = playCost(card);
+                return canPayCost(cost) ? '可用' : missingCostText(cost);
+            }
+
+            function skillUseCost(skill) {
+                if (!skill) return {};
+                if (skill.type !== '技能') return {};
+                if ((myState.value.temp_modifiers || []).some(m => m.type === 'next_skill_cost_zero' && (m.remaining_uses || 0) > 0)) {
+                    return {};
+                }
+                const cost = { ...(hasCost({ elements_cost: skill.elements_expense }) ? skill.elements_expense : (skill.elements_cost || {})) };
+                if (skill.category === '气' && hasFriendlyStormChimera()) {
+                    cost['气'] = Math.max(0, Number(cost['气'] || 0) - 1);
+                    if (cost['气'] <= 0) delete cost['气'];
+                }
+                return cost;
+            }
+
+            function hasFriendlyStormChimera() {
+                const units = myState.value?.units || [];
+                for (let col = 0; col < 3; col++) {
+                    for (let row = 0; row < 3; row++) {
+                        const unit = units[col]?.[row];
+                        if (unit && unit.number === '1321010' && !(unit.statuses?.['石化'] > 0)) return true;
+                    }
+                }
+                return false;
+            }
+
+            function clearSelection() {
+                selectedHandCard.value = null;
+                selectedAttacker.value = null;
+                selectedSkill.value = null;
+                selectedBoostSkills.value = [];
+                pendingExtraTargetCast.value = null;
+                hoveredOpponentCell.value = null;
+            }
+
+            function statusEntries(card) {
+                if (!card) return [];
+                const entries = [];
+                if (card.is_horizontal) entries.push({ label: '横置' });
+                for (const [name, count] of Object.entries(card.statuses || {})) {
+                    if (Number(count) > 0) entries.push({ label: `${name}${Number(count) > 1 ? count : ''}` });
+                }
+                return entries.slice(0, 3);
+            }
+
+            function groupedCards(cards) {
+                const groups = new Map();
+                for (const raw of cards || []) {
+                    if (!raw) continue;
+                    const key = raw.number || raw.instance_id || raw.name;
+                    const current = groups.get(key);
+                    if (current) {
+                        current.count += Number(raw.count || 1);
+                    } else {
+                        groups.set(key, { ...raw, count: Number(raw.count || 1) });
+                    }
+                }
+                return [...groups.values()].sort((a, b) => String(a.number || a.name).localeCompare(String(b.number || b.name)));
+            }
+
+            function openPileView(owner, zone) {
+                if (owner !== 'me' && zone === 'deck') return;
+                const player = owner === 'me' ? myState.value : opponent.value;
+                const ownerName = owner === 'me' ? (myState.value.player_name || '你') : (opponent.value.player_name || '对手');
+                const cards = zone === 'deck'
+                    ? groupedCards(player.deck_summary || [])
+                    : groupedCards(player.graveyard || []);
+                pileView.value = {
+                    zone,
+                    ownerName,
+                    title: zone === 'deck' ? `剩余卡组 (${player.deck_count || 0})` : `弃牌堆 (${player.graveyard?.length || 0})`,
+                    cards,
+                };
+            }
+
+            function closePileView() {
+                pileView.value = null;
+            }
+
+            const paymentRequest = ref(null);
+            const paymentSelection = ref({});
+            const devourRequest = ref(null);
+            const devourSelection = ref([]);
+            const pendingSummonDevour = ref({});
+
+            function needsPaymentChoice(cost) {
+                if (!cost || Number(cost['无'] || 0) <= 0) return false;
+                return ELEMENT_ORDER.filter(elem => Number(myState.value.elements?.[elem] || 0) > 0).length > 1;
+            }
+
+            function sendPaidAction(action, data, cost, title, afterSend) {
+                const payment = calculatePayment(cost);
+                if (!payment) {
+                    addLog(`${title} 元素不足`);
+                    return;
+                }
+                if (needsPaymentChoice(cost)) {
+                    paymentSelection.value = {};
+                    paymentRequest.value = { action, data, cost: { ...(cost || {}) }, title, afterSend };
+                    return;
+                }
+                sendAction(action, data);
+                if (afterSend) afterSend();
+            }
+
+            function paymentElements() {
+                return ELEMENT_ORDER.filter(elem => Number(myState.value.elements?.[elem] || 0) > 0);
+            }
+
+            function selectedPaymentTotal() {
+                return Object.values(paymentSelection.value).reduce((sum, value) => sum + Number(value || 0), 0);
+            }
+
+            function canAddPayment(elem) {
+                if (!paymentRequest.value) return false;
+                if (selectedPaymentTotal() >= totalCost(paymentRequest.value.cost)) return false;
+                return Number(paymentSelection.value[elem] || 0) < Number(myState.value.elements?.[elem] || 0);
+            }
+
+            function addPayment(elem) {
+                if (!canAddPayment(elem)) return;
+                paymentSelection.value = {
+                    ...paymentSelection.value,
+                    [elem]: Number(paymentSelection.value[elem] || 0) + 1,
+                };
+            }
+
+            function isPaymentSelectionValid() {
+                if (!paymentRequest.value) return false;
+                if (selectedPaymentTotal() !== totalCost(paymentRequest.value.cost)) return false;
+                return isExactPaymentForCost(paymentSelection.value, paymentRequest.value.cost);
+            }
+
+            function paymentRemainingText() {
+                if (!paymentRequest.value) return '';
+                if (isPaymentSelectionValid()) return '支付组合有效';
+                const need = totalCost(paymentRequest.value.cost) - selectedPaymentTotal();
+                if (need > 0) return `还需选择 ${need} 个元素`;
+                return '当前组合不能支付这项费用';
+            }
+
+            function confirmPayment() {
+                if (!isPaymentSelectionValid()) return;
+                const req = paymentRequest.value;
+                sendAction(req.action, { ...req.data, payment: { ...paymentSelection.value } });
+                if (req.afterSend) req.afterSend();
+                paymentRequest.value = null;
+                paymentSelection.value = {};
+            }
+
+            function cancelPayment() {
+                paymentRequest.value = null;
+                paymentSelection.value = {};
+            }
+
+            // Context menu for cards
+            const contextMenu = ref({ show: false, x: 0, y: 0, card: null, source: '' });
+
+            function showCardContextMenu(event, card, source) {
+                contextMenu.value = {
+                    show: true,
+                    x: event.clientX,
+                    y: event.clientY,
+                    card: card,
+                    source: source
+                };
+            }
+
+            function hideContextMenu() {
+                contextMenu.value.show = false;
+            }
+
+            function contextMenuAction(action) {
+                const card = contextMenu.value.card;
+                const source = contextMenu.value.source;
+                if (!card) return;
+
+                switch (action) {
+                    case 'detail':
+                        showCardDetail(card);
+                        break;
+                    case 'learn':
+                        if (source === 'skill_pool') {
+                            learnSkill(card);
+                        }
+                        break;
+                    case 'use':
+                        if (source === 'hand') {
+                            if (isConsumable(card)) {
+                                selectedHandCard.value = null;
+                                if (card.is_counter_trap) {
+                                    sendAction('use_item', { instance_id: card.instance_id });
+                                    addLog(`盖放 ${card.name}`);
+                                } else {
+                                    sendPaidAction('use_item', { instance_id: card.instance_id }, playCost(card), `使用 ${card.name}`, () => addLog(`使用 ${card.name}`));
+                                }
+                            } else if (card.type === '道具' && !card.is_terrain) {
+                                selectedHandCard.value = null;
+                                sendPaidAction('equip', { instance_id: card.instance_id }, playCost(card), `装备 ${card.name}`, () => addLog(`装备 ${card.name}`));
+                            } else {
+                                selectHandCard(card);
+                            }
+                        }
+                        break;
+                }
+                hideContextMenu();
+            }
+
+            function sendAction(action, data = {}) {
+                if (ws && ws.readyState === WebSocket.OPEN)
+                    ws.send(JSON.stringify({ action, data }));
+            }
+
+            function sendClientLog(level, message, data = {}) {
+                if (!ws || ws.readyState !== WebSocket.OPEN) return;
+                ws.send(JSON.stringify({
+                    action: 'client_log',
+                    data: {
+                        level,
+                        message,
+                        url: location.href,
+                        user_agent: navigator.userAgent,
+                        ...data
+                    }
+                }));
+            }
+
+            function mulligan(keep) {
+                sendAction('mulligan', { keep });
+                mulliganSubmitted.value = true;
+                addLog(keep ? '保留手牌' : '重抽手牌');
+            }
+
+            function isConsumable(card) {
+                if (!card || card.type !== '道具') return false;
+                return !!card.is_consumable;
+            }
+
+            function selectHandCard(card) {
+                if (!isMyTurn.value || gameState.value.phase !== 'main') return;
+                selectedAttacker.value = null;
+                selectedSkill.value = null;
+                if (!canPlayHandCard(card)) {
+                    addLog(`${card.name} ${missingCostText(playCost(card))}`);
+                    selectedHandCard.value = null;
+                    return;
+                }
+                if (selectedHandCard.value === card) {
+                    if (card.type === '道具' && !card.is_terrain) {
+                        if (isConsumable(card)) {
+                            if (card.is_counter_trap) {
+                                sendAction('use_item', { instance_id: card.instance_id });
+                                addLog(`盖放 ${card.name}`);
+                            } else {
+                                sendPaidAction('use_item', { instance_id: card.instance_id }, playCost(card), `使用 ${card.name}`, () => addLog(`使用 ${card.name}`));
+                            }
+                        } else {
+                            sendPaidAction('equip', { instance_id: card.instance_id }, playCost(card), `装备 ${card.name}`, () => addLog(`装备 ${card.name}`));
+                        }
+                        selectedHandCard.value = null;
+                        return;
+                    }
+                    selectedHandCard.value = null;
+                } else {
+                    selectedHandCard.value = card;
+                    if (card.type === '伙伴') addLog(`选择 ${card.name}，点击空格放置`);
+                    else if (card.type === '道具' && card.is_terrain) addLog(`选择地形 ${card.name}，点击空格放置`);
+                    else if (card.type === '道具' && isConsumable(card)) addLog(`选择 ${card.name}，再次点击使用`);
+                    else if (card.type === '道具') addLog(`选择 ${card.name}，再次点击装备`);
+                }
+            }
+
+            function canSummonAt(col, row) {
+                return selectedHandCard.value && selectedHandCard.value.type === '伙伴' && !getMyUnit(col, row);
+            }
+
+            function canUseMyCell(col, row) {
+                if (!selectedHandCard.value) return false;
+                if (selectedHandCard.value.is_terrain) return !getMyTerrain(col, row);
+                if (selectedHandCard.value.type === '伙伴') return !getMyUnit(col, row);
+                return false;
+            }
+
+            function handleCellClick(ownerSlot, col, row) {
+                if (ownerSlot === mySlot.value && selectedHandCard.value && selectedHandCard.value.is_terrain) {
+                    if (!getMyTerrain(col, row)) { placeTerrainCard(selectedHandCard.value, col, row); return; }
+                }
+                if (ownerSlot === mySlot.value && selectedHandCard.value && selectedHandCard.value.type === '伙伴') {
+                    if (!getMyUnit(col, row)) { summonCard(selectedHandCard.value, col, row); return; }
+                }
+                if (ownerSlot === mySlot.value && selectedSkill.value && isFriendlySpellTarget(col, row)) { castSpellAt(col, row); return; }
+                if (ownerSlot !== mySlot.value && selectedAttacker.value) { attackTarget(col, row); return; }
+                if (ownerSlot !== mySlot.value && selectedSkill.value) { castSpellAt(col, row); return; }
+            }
+
+            function handleUnitImageClick(ownerSlot, col, row, unit) {
+                if (selectedSkill.value && ((ownerSlot === mySlot.value && isFriendlySpellTarget(col, row)) || ownerSlot !== mySlot.value)) {
+                    handleCellClick(ownerSlot, col, row);
+                    return;
+                }
+                if (ownerSlot !== mySlot.value && selectedAttacker.value) {
+                    handleCellClick(ownerSlot, col, row);
+                    return;
+                }
+                showCardDetail(unit);
+            }
+
+            function placeTerrainCard(card, col, row) {
+                sendPaidAction('place_terrain', { instance_id: card.instance_id, col, row }, playCost(card), `放置 ${card.name}`, () => {
+                    selectedHandCard.value = null;
+                    addLog(`放置地形 ${card.name} → (${col},${row})`);
+                });
+            }
+
+            function summonDevourRequirement(card) {
+                return card?.devour_requirement || null;
+            }
+
+            function loadSatisfiesRequirement(unit, requirement) {
+                if (!unit || !requirement) return false;
+                const gain = loadContribution(unit, requirement);
+                return Object.entries(requirement).every(([elem, amount]) => Number(gain[elem] || 0) >= Number(amount || 0));
+            }
+
+            function loadContribution(card, requirement = null) {
+                const total = {};
+                for (const [elem, amount] of Object.entries(card?.elements_gain || {})) {
+                    total[elem] = Number(total[elem] || 0) + Math.max(0, Number(amount || 0));
+                }
+                if (requirement && Object.prototype.hasOwnProperty.call(requirement, '血')) {
+                    total['血'] = Math.max(0, Number(card?.current_life ?? card?.life ?? 0));
+                }
+                return total;
+            }
+
+            function addLoadMaps(cards, requirement = null) {
+                const total = {};
+                for (const card of cards) {
+                    for (const [elem, amount] of Object.entries(loadContribution(card, requirement))) {
+                        total[elem] = Number(total[elem] || 0) + Math.max(0, Number(amount || 0));
+                    }
+                }
+                return total;
+            }
+
+            const devourSelectedLoad = computed(() => {
+                if (!devourRequest.value) return {};
+                const selected = new Set(devourSelection.value);
+                return addLoadMaps(devourCandidates(devourRequest.value.card).filter(card => selected.has(card.instance_id)), devourRequest.value.requirement);
+            });
+
+            const devourSelectionMeetsRequirement = computed(() => {
+                const requirement = devourRequest.value?.requirement || {};
+                return Object.entries(requirement).every(([elem, amount]) => Number(devourSelectedLoad.value[elem] || 0) >= Number(amount || 0));
+            });
+
+            function devourCandidates(card) {
+                const requirement = summonDevourRequirement(card);
+                if (!requirement) return [];
+                const units = [];
+                for (let col = 0; col < 3; col++) {
+                    for (let row = 0; row < 3; row++) {
+                        const unit = getMyUnit(col, row);
+                        if (!unit || unit.type !== '伙伴') continue;
+                        if (unit.is_hero) continue;
+                        units.push(unit);
+                    }
+                }
+                return units;
+            }
+
+            function beginSummonDevour(card, col, row) {
+                const candidates = devourCandidates(card);
+                const requirement = summonDevourRequirement(card) || {};
+                if (!candidates.length || !Object.entries(requirement).every(([elem, amount]) => Number(addLoadMaps(candidates, requirement)[elem] || 0) >= Number(amount || 0))) {
+                    addLog(`${card.name} 没有满足吞噬负载的友方伙伴`);
+                    return;
+                }
+                devourSelection.value = [];
+                devourRequest.value = { card, col, row, requirement };
+            }
+
+            function toggleDevourSelection(candidate) {
+                const id = candidate?.instance_id;
+                if (!id) return;
+                if (devourSelection.value.includes(id)) {
+                    devourSelection.value = devourSelection.value.filter(existing => existing !== id);
+                } else {
+                    devourSelection.value = [...devourSelection.value, id];
+                }
+            }
+
+            function confirmDevourSelection() {
+                if (!devourRequest.value || !devourSelectionMeetsRequirement.value) return;
+                const { card, col, row } = devourRequest.value;
+                pendingSummonDevour.value = {
+                    ...pendingSummonDevour.value,
+                    [card.instance_id]: [...devourSelection.value],
+                };
+                devourRequest.value = null;
+                summonCard(card, col, row);
+            }
+
+            function cancelDevourSelection() {
+                devourRequest.value = null;
+                devourSelection.value = [];
+            }
+
+            function summonCard(card, col, row) {
+                const requirement = summonDevourRequirement(card);
+                const devourIDs = pendingSummonDevour.value[card.instance_id] || [];
+                if (requirement && !devourIDs.length) {
+                    beginSummonDevour(card, col, row);
+                    return;
+                }
+                const data = { instance_id: card.instance_id, col, row };
+                if (devourIDs.length) data.devour_ids = devourIDs;
+                sendPaidAction('summon', data, playCost(card), `召唤 ${card.name}`, () => {
+                    const next = { ...pendingSummonDevour.value };
+                    delete next[card.instance_id];
+                    pendingSummonDevour.value = next;
+                    selectedHandCard.value = null;
+                    devourSelection.value = [];
+                    addLog(`召唤 ${card.name} → (${col},${row})`);
+                });
+            }
+
+            function canConsumeUnit(unit) {
+                if (!unit || unit.is_horizontal) return false;
+                if (unit.statuses?.['眩晕'] > 0 || unit.statuses?.['冷却'] > 0) return false;
+                return isMyTurn.value && gameState.value.phase === 'main';
+            }
+            function unitActionChips(unit) {
+                if (!isMyTurn.value || gameState.value.phase !== 'main' || !unit) return [];
+                const chips = [];
+                if (unit.bound_skills?.length) chips.push('绑');
+                if (canConsumeUnit(unit)) chips.push('消');
+                if (canAttackWith(unit)) chips.push('攻');
+                if (canUsePerTurn(unit)) chips.push('技');
+                if (canUseUltimate(unit)) chips.push('绝');
+                return chips;
+            }
+            function consumeCard(unit) {
+                sendAction('consume', { instance_id: unit.instance_id });
+                addLog(`消耗 ${unit.name}`);
+            }
+
+            function canAttackWith(unit) {
+                if (!isMyTurn.value || gameState.value.phase !== 'main') return false;
+                if (!unit || unit.is_horizontal) return false;
+                if ((unit.current_attack ?? unit.attack) <= 0) return false;
+                if (unit.position && unit.position.row !== myFrontRow.value) return false;
+                return true;
+            }
+            function selectAttacker(unit) {
+                selectedHandCard.value = null; selectedSkill.value = null;
+                selectedAttacker.value = selectedAttacker.value === unit ? null : unit;
+                if (selectedAttacker.value) addLog(`选择 ${unit.name} 攻击，点击敌方目标`);
+            }
+            function isAttackTarget(col, row) {
+                return selectedAttacker.value && row === opponentFrontRow.value && getOpponentUnit(col, row);
+            }
+            const hasActiveTargeting = computed(() => !!selectedAttacker.value || !!selectedSkill.value);
+            function isValidOpponentTarget(col, row) {
+                if (!getOpponentUnit(col, row)) return false;
+                if (selectedAttacker.value) return row === opponentFrontRow.value;
+                if (!selectedSkill.value) return false;
+                if (pendingExtraTargetCast.value && selectedSkill.value.number === '3321001') return true;
+                return selectedSkillHasPierce() || row === opponentFrontRow.value;
+            }
+            function isSpellTarget(col, row) {
+                return !!selectedSkill.value && isValidOpponentTarget(col, row);
+            }
+            function hoverOpponentCell(col, row) {
+                hoveredOpponentCell.value = { col, row };
+            }
+            function clearHoverOpponentCell(col, row) {
+                if (hoveredOpponentCell.value?.col === col && hoveredOpponentCell.value?.row === row) {
+                    hoveredOpponentCell.value = null;
+                }
+            }
+            function isSpellAreaPreview(col, row) {
+                if (!selectedSkill.value || !hoveredOpponentCell.value) return false;
+                const center = hoveredOpponentCell.value;
+                if (!isValidOpponentTarget(center.col, center.row)) return false;
+                const area = selectedSkill.value.spell_area || 'single';
+                if (area === 'square') {
+                    const startCol = Math.min(Math.max(center.col, 0), 1);
+                    const startRow = Math.min(Math.max(center.row, 0), 1);
+                    return col >= startCol && col < startCol + 2 && row >= startRow && row < startRow + 2;
+                }
+                if (area === 'all') return true;
+                if (area === 'column') return col === center.col;
+                if (area === 'front_row') return row === opponentFrontRow.value;
+                if (area === 'splash_cross') {
+                    return (col === center.col && row === center.row) ||
+                        (Math.abs(col - center.col) + Math.abs(row - center.row) === 1);
+                }
+                return col === center.col && row === center.row;
+            }
+            function isFriendlySpellTarget(col, row) {
+                return !!selectedSkill.value && !!selectedSkill.value.allows_friendly_target && !!getMyUnit(col, row);
+            }
+            function attackTarget(col, row) {
+                if (!selectedAttacker.value) return;
+                sendAction('attack', { attacker_id: selectedAttacker.value.instance_id, target_col: col, target_row: row });
+                addLog(`${selectedAttacker.value.name} 攻击 → (${col},${row})`);
+                selectedAttacker.value = null;
+            }
+
+            function canCastSkill(skill) {
+                if (!isMyTurn.value || gameState.value.phase !== 'main' || !skill || skill.is_horizontal) return false;
+                if (skill.statuses?.['冷却'] > 0 || skill.statuses?.['石化'] > 0) return false;
+                if (!skill.can_attack) return false;
+                if (!canPayCost(skillUseCost(skill))) return false;
+                return true;
+            }
+            function skillActionChips(skill) {
+                if (!isMyTurn.value || gameState.value.phase !== 'main' || !skill) return [];
+                const chips = [];
+                if (canCastSkill(skill)) chips.push('施');
+                if (selectedSkill.value && canBoostWith(skill)) chips.push('强');
+                return chips;
+            }
+            function canShowCostHint(skill) {
+                return !!skill && isMyTurn.value && gameState.value.phase === 'main' &&
+                    !skill.is_horizontal && !canCastSkill(skill) && !canPayCost(skillUseCost(skill));
+            }
+            function selectSkillToCast(skill) {
+                selectedHandCard.value = null; selectedAttacker.value = null;
+                selectedSkill.value = selectedSkill.value === skill ? null : skill;
+                selectedBoostSkills.value = [];
+                if (!selectedSkill.value) return;
+                if (!skillNeedsTarget(skill)) {
+                    castSpellWithoutTarget();
+                    return;
+                }
+                addLog(`选择法术 ${skill.name}，点击敌方目标`);
+            }
+
+            // Boost skill selection for attack casting
+            const selectedBoostSkills = ref([]);
+            const pendingExtraTargetCast = ref(null);
+
+            function canBoostWith(skill) {
+                if (!selectedSkill.value || !skill || skill.is_horizontal) return false;
+                if (skill.instance_id === selectedSkill.value.instance_id) return false;
+                if (!canUseSkillAsAttackBoost(skill)) return false;
+                if (!canPayCost(mergedDefenseCost([selectedSkill.value.instance_id, ...selectedBoostSkills.value, skill.instance_id]))) return false;
+                return true;
+            }
+            function selectedSkillHasPierce() {
+                if (!selectedSkill.value) return false;
+                if (selectedSkill.value.has_pierce) return true;
+                return selectedBoostSkills.value.some(id => {
+                    const boost = allMySkills.value.find(skill => skill && skill.instance_id === id);
+                    return boost?.number === '3121015';
+                });
+            }
+            function toggleBoostSkill(skill) {
+                const idx = selectedBoostSkills.value.indexOf(skill.instance_id);
+                if (idx >= 0) selectedBoostSkills.value.splice(idx, 1);
+                else selectedBoostSkills.value.push(skill.instance_id);
+            }
+
+            function castSpellAt(col, row) {
+                if (!selectedSkill.value) return;
+                if (pendingExtraTargetCast.value && selectedSkill.value.number === '3321001') {
+                    const data = { ...pendingExtraTargetCast.value };
+                    if (data.target_col !== col || data.target_row !== row) {
+                        data.extra_target_col = col;
+                        data.extra_target_row = row;
+                    }
+                    const skillName = selectedSkill.value.name;
+                    const boostCount = selectedBoostSkills.value.length;
+                    const cost = mergedDefenseCost([selectedSkill.value.instance_id, ...selectedBoostSkills.value]);
+                    sendPaidAction('cast_spell', data, cost, `施放 ${skillName}`, () => {
+                        addLog(`施放 ${skillName} → (${data.target_col},${data.target_row})` +
+                            (data.extra_target_col !== undefined ? ` + 额外(${data.extra_target_col},${data.extra_target_row})` : '') +
+                            (boostCount > 0 ? ` (+${boostCount}强化)` : ''));
+                        selectedSkill.value = null;
+                        selectedBoostSkills.value = [];
+                        pendingExtraTargetCast.value = null;
+                    });
+                    return;
+                }
+                const data = {
+                    instance_id: selectedSkill.value.instance_id,
+                    target_type: 'unit',
+                    target_col: col,
+                    target_row: row
+                };
+                if (selectedBoostSkills.value.length > 0) {
+                    data.boost_ids = [...selectedBoostSkills.value];
+                }
+                if (selectedSkill.value.number === '3321001') {
+                    pendingExtraTargetCast.value = data;
+                    addLog('闪电链：再点击一个敌方单位作为额外目标；再次点击同一目标则不选择额外目标。');
+                    return;
+                }
+                const skillName = selectedSkill.value.name;
+                const boostCount = selectedBoostSkills.value.length;
+                const cost = mergedDefenseCost([selectedSkill.value.instance_id, ...selectedBoostSkills.value]);
+                sendPaidAction('cast_spell', data, cost, `施放 ${skillName}`, () => {
+                    addLog(`施放 ${skillName} → (${col},${row})` +
+                        (boostCount > 0 ? ` (+${boostCount}强化)` : ''));
+                    selectedSkill.value = null;
+                    selectedBoostSkills.value = [];
+                    pendingExtraTargetCast.value = null;
+                });
+            }
+
+            function castSpellWithoutTarget() {
+                if (!selectedSkill.value) return;
+                const data = {
+                    instance_id: selectedSkill.value.instance_id,
+                    target_type: 'none'
+                };
+                if (selectedBoostSkills.value.length > 0) {
+                    data.boost_ids = [...selectedBoostSkills.value];
+                }
+                const skillName = selectedSkill.value.name;
+                const cost = mergedDefenseCost([selectedSkill.value.instance_id, ...selectedBoostSkills.value]);
+                sendPaidAction('cast_spell', data, cost, `施放 ${skillName}`, () => {
+                    addLog(`施放 ${skillName}`);
+                    selectedSkill.value = null;
+                    selectedBoostSkills.value = [];
+                    pendingExtraTargetCast.value = null;
+                });
+            }
+
+            function skillNeedsTarget(skill) {
+                if (!skill) return false;
+                return !!skill.needs_target;
+            }
+
+            // Defense skill selection state
+            const defenseSelected = ref([]);
+            const defenseBoostSelected = ref([]);
+            const defenseOverexertSelected = ref([]);
+
+            const availableDefenseSkills = computed(() => {
+                if (!showDefenseWindow.value) return [];
+                return (myState.value.skills || []).filter(canUseSkillAsDefense);
+            });
+
+            const availableReactionSkills = computed(() => {
+                if (!showDefenseWindow.value) return [];
+                return [
+                    ...(myState.value.skills || []),
+                    ...(myState.value.equipment || []),
+                ].filter(Boolean).filter(canUseSkillAsReaction);
+            });
+
+            const defenseOverexertUnits = computed(() => {
+                if (!showDefenseWindow.value || !myState.value.units) return [];
+                const units = [];
+                for (let col = 0; col < 3; col++) {
+                    for (let row = 0; row < 3; row++) {
+                        const unit = getMyUnit(col, row);
+                        if (unit && canOverexertForDefense(unit)) units.push(unit);
+                    }
+                }
+                for (const equipment of (myState.value.equipment || [])) {
+                    if (equipment && canOverexertForDefense(equipment)) units.push(equipment);
+                }
+                return units;
+            });
+
+            const availableBoostSkills = computed(() => {
+                if (!showDefenseWindow.value || defenseSelected.value.length === 0) return [];
+                return (myState.value.skills || []).filter(s =>
+                    canUseSkillAsDefenseBoost(s) && !defenseSelected.value.includes(s.instance_id)
+                );
+            });
+
+            function canOverexertForDefense(unit) {
+                return !!unit && !unit.is_horizontal &&
+                    !(unit.statuses?.['眩晕'] > 0) &&
+                    !(unit.statuses?.['冷却'] > 0);
+            }
+
+            function mergedDefenseCost(ids) {
+                const merged = {};
+                for (const id of ids) {
+                    const skill = allMySkills.value.find(s => s && s.instance_id === id);
+                    if (!skill) continue;
+                    for (const [elem, amount] of Object.entries(skillUseCost(skill))) {
+                        merged[elem] = (merged[elem] || 0) + Number(amount || 0);
+                    }
+                }
+                return merged;
+            }
+
+            const totalDefenseCost = computed(() => mergedDefenseCost([...defenseSelected.value, ...defenseBoostSelected.value]));
+
+            const defenseAvailableElements = computed(() => {
+                const available = cloneElements(myState.value.elements || {});
+                const units = defenseOverexertUnits.value;
+                for (const id of defenseOverexertSelected.value) {
+                    const unit = units.find(u => u.instance_id === id);
+                    if (!unit) continue;
+                    for (const [elem, amount] of Object.entries(unit.elements_gain || {})) {
+                        available[elem] = Number(available[elem] || 0) + Number(amount || 0);
+                    }
+                }
+                return available;
+            });
+
+            function isSkillReady(skill) {
+                return !!skill && !skill.is_horizontal &&
+                    !(skill.statuses?.['冷却'] > 0) &&
+                    !(skill.statuses?.['石化'] > 0);
+            }
+
+            function canUseSkillAsDefense(skill) {
+                if (!isSkillReady(skill)) return false;
+                return !!skill.can_defend;
+            }
+
+            function canUseSkillAsReaction(skill) {
+                if (!skill) return false;
+                if (!skill.can_react) return false;
+                if (skill.type === '技能' && !isSkillReady(skill)) return false;
+                if (skill.type !== '技能' && skill.statuses?.['石化'] > 0) return false;
+                return calculatePaymentWithAvailable(defenseAvailableElements.value, skillUseCost(skill)) !== null;
+            }
+
+            function canUseSkillAsAttackBoost(skill) {
+                if (!isSkillReady(skill)) return false;
+                return !!skill.can_attack_boost;
+            }
+
+            function canUseSkillAsDefenseBoost(skill) {
+                if (!isSkillReady(skill)) return false;
+                return !!skill.can_defense_boost;
+            }
+
+            const totalDefensePower = computed(() => {
+                let power = 0;
+                const skills = myState.value.skills || [];
+                for (const id of defenseSelected.value) {
+                    const sk = skills.find(s => s && s.instance_id === id);
+                    if (sk) power += Math.max(sk.power || 0, 0);
+                }
+                for (const id of defenseBoostSelected.value) {
+                    const sk = skills.find(s => s && s.instance_id === id);
+                    if (sk) power += Math.max(sk.power || 0, 0);
+                }
+                return power;
+            });
+
+            const canSubmitDefense = computed(() => {
+                if (Number(gameState.value?.pending_spell?.power || 0) <= 0) return true;
+                if (defenseSelected.value.length === 0) return false;
+                return calculatePaymentWithAvailable(defenseAvailableElements.value, totalDefenseCost.value) !== null;
+            });
+
+            function toggleDefenseOverexert(unit) {
+                const idx = defenseOverexertSelected.value.indexOf(unit.instance_id);
+                if (idx >= 0) defenseOverexertSelected.value.splice(idx, 1);
+                else defenseOverexertSelected.value.push(unit.instance_id);
+            }
+
+            function toggleDefenseSkill(skill) {
+                const idx = defenseSelected.value.indexOf(skill.instance_id);
+                if (idx >= 0) {
+                    defenseSelected.value.splice(idx, 1);
+                    // Also remove from boost if present
+                    const bi = defenseBoostSelected.value.indexOf(skill.instance_id);
+                    if (bi >= 0) defenseBoostSelected.value.splice(bi, 1);
+                } else {
+                    defenseSelected.value.push(skill.instance_id);
+                }
+            }
+
+            function toggleDefenseBoost(skill) {
+                const idx = defenseBoostSelected.value.indexOf(skill.instance_id);
+                if (idx >= 0) {
+                    defenseBoostSelected.value.splice(idx, 1);
+                } else {
+                    defenseBoostSelected.value.push(skill.instance_id);
+                }
+            }
+
+            function reactSpell(skill) {
+                if (!canUseSkillAsReaction(skill)) {
+                    addLog('响应费用不足');
+                    return;
+                }
+                sendAction('react_spell', {
+                    instance_id: skill.instance_id,
+                    overexert_ids: [...defenseOverexertSelected.value],
+                });
+                addLog(`响应 ${skill.name}`);
+                defenseOverexertSelected.value = [];
+            }
+
+            function submitDefend() {
+                if (!canSubmitDefense.value) {
+                    addLog('防御元素不足');
+                    return;
+                }
+                const data = {
+                    skill_ids: [...defenseSelected.value],
+                    boost_ids: [...defenseBoostSelected.value],
+                    overexert_ids: [...defenseOverexertSelected.value],
+                };
+                const skillCount = defenseSelected.value.length;
+                const boostCount = defenseBoostSelected.value.length;
+                const overexertCount = defenseOverexertSelected.value.length;
+                sendAction('defend', data);
+                addLog(`防御 (${skillCount}技能, +${boostCount}强化, ${overexertCount}透支)`);
+                defenseSelected.value = [];
+                defenseBoostSelected.value = [];
+                defenseOverexertSelected.value = [];
+            }
+
+            function noDefend() {
+                sendAction('no_defend', {});
+                addLog('不防御');
+                defenseSelected.value = [];
+                defenseBoostSelected.value = [];
+                defenseOverexertSelected.value = [];
+            }
+
+            // Pending action selection
+            const pendingSelected = ref([]);
+            const pendingDeckOrder = ref([]);
+            const pendingDeckBottom = ref([]);
+            const pendingDeckKey = ref('');
+            const pendingOverexertSelected = ref([]);
+
+            const pendingAction = computed(() => gameState.value?.pending_action || null);
+            const showPendingAction = computed(() => pendingAction.value != null);
+            const isCounterPending = () => pendingAction.value?.type === 'counter_trigger';
+
+            const pendingOverexertUnits = computed(() => {
+                if (!isCounterPending() || !pendingAction.value?.can_overexert || !myState.value.units) return [];
+                const units = [];
+                const selectedCounter = new Set(pendingSelected.value);
+                for (let col = 0; col < 3; col++) {
+                    for (let row = 0; row < 3; row++) {
+                        const unit = getMyUnit(col, row);
+                        if (unit && canOverexertForDefense(unit)) units.push(unit);
+                    }
+                }
+                for (const equipment of (myState.value.equipment || [])) {
+                    if (equipment && canOverexertForDefense(equipment) && !selectedCounter.has(equipment.instance_id)) units.push(equipment);
+                }
+                return units;
+            });
+
+            function togglePendingOverexert(unit) {
+                const idx = pendingOverexertSelected.value.indexOf(unit.instance_id);
+                if (idx >= 0) pendingOverexertSelected.value.splice(idx, 1);
+                else pendingOverexertSelected.value.push(unit.instance_id);
+            }
+
+            function isWaterDivinationPending() {
+                return pendingAction.value?.type === 'water_divination_search';
+            }
+
+            function ensurePendingDeckOrder() {
+                if (!isWaterDivinationPending()) return;
+                const ids = (pendingAction.value?.candidates || []).map(candidate => candidate.instance_id);
+                const key = `${pendingAction.value?.type || ''}:${ids.join('|')}`;
+                if (pendingDeckKey.value === key) return;
+                pendingDeckKey.value = key;
+                pendingDeckOrder.value = [...ids];
+                pendingDeckBottom.value = [];
+                pendingSelected.value = pendingSelected.value.filter(id => ids.includes(id));
+            }
+
+            function pendingCandidateByID(id) {
+                return (pendingAction.value?.candidates || []).find(candidate => candidate.instance_id === id);
+            }
+
+            function pendingOrderedCandidates() {
+                if (!isWaterDivinationPending()) return pendingAction.value?.candidates || [];
+                ensurePendingDeckOrder();
+                const ordered = pendingDeckOrder.value
+                    .map(id => pendingCandidateByID(id))
+                    .filter(Boolean);
+                const seen = new Set(ordered.map(candidate => candidate.instance_id));
+                for (const candidate of pendingAction.value?.candidates || []) {
+                    if (!seen.has(candidate.instance_id)) ordered.push(candidate);
+                }
+                return ordered;
+            }
+
+            function isPendingBottom(id) {
+                ensurePendingDeckOrder();
+                return pendingDeckBottom.value.includes(id);
+            }
+
+            function movePendingCandidate(id, direction) {
+                ensurePendingDeckOrder();
+                const idx = pendingDeckOrder.value.indexOf(id);
+                const next = idx + direction;
+                if (idx < 0 || next < 0 || next >= pendingDeckOrder.value.length) return;
+                const order = [...pendingDeckOrder.value];
+                [order[idx], order[next]] = [order[next], order[idx]];
+                pendingDeckOrder.value = order;
+            }
+
+            function togglePendingBottom(id) {
+                ensurePendingDeckOrder();
+                if (pendingSelected.value.includes(id)) return;
+                const idx = pendingDeckBottom.value.indexOf(id);
+                if (idx >= 0) {
+                    pendingDeckBottom.value.splice(idx, 1);
+                } else {
+                    pendingDeckBottom.value.push(id);
+                }
+            }
+
+            function pendingTopOrder() {
+                ensurePendingDeckOrder();
+                return pendingDeckOrder.value.filter(id => !pendingSelected.value.includes(id) && !pendingDeckBottom.value.includes(id));
+            }
+
+            function pendingBottomOrder() {
+                ensurePendingDeckOrder();
+                return pendingDeckOrder.value.filter(id => !pendingSelected.value.includes(id) && pendingDeckBottom.value.includes(id));
+            }
+
+            function togglePendingSelect(candidate) {
+                if (candidate.can_select === false) return;
+                const id = candidate.instance_id;
+                const idx = pendingSelected.value.indexOf(id);
+                if (idx >= 0) {
+                    pendingSelected.value.splice(idx, 1);
+                } else {
+                    if (pendingAction.value?.type === 'muling_return' && candidate.side) {
+                        const existingSameSide = pendingSelected.value.some(selectedID => {
+                            const selected = pendingAction.value.candidates.find(c => c.instance_id === selectedID);
+                            return selected?.side === candidate.side;
+                        });
+                        if (existingSameSide) return;
+                    }
+                    const max = pendingAction.value?.max_select || 1;
+                    if (pendingSelected.value.length < max) {
+                        pendingSelected.value.push(id);
+                    }
+                }
+            }
+
+            function submitPendingAction() {
+                const payload = { selected: [...pendingSelected.value] };
+                if (isWaterDivinationPending()) {
+                    payload.top_order = pendingTopOrder();
+                    payload.bottom_order = pendingBottomOrder();
+                }
+                if (isCounterPending()) {
+                    payload.overexert_ids = [...pendingOverexertSelected.value];
+                }
+                sendAction('resolve_action', payload);
+                addLog('确认选择');
+                pendingSelected.value = [];
+                pendingDeckOrder.value = [];
+                pendingDeckBottom.value = [];
+                pendingDeckKey.value = '';
+                pendingOverexertSelected.value = [];
+            }
+
+            function zoneLabel(zone) {
+                return {
+                    hand: '手牌',
+                    equipment: '装备',
+                    skill: '技能',
+                    unit: '战场',
+                    deck: '卡组',
+                }[zone] || zone;
+            }
+
+            // Ability functions
+            function canUsePerTurn(unit) {
+                if (!unit || !unit.has_per_turn) return false;
+                if (unit.statuses?.['石化'] > 0 || unit.statuses?.['眩晕'] > 0) return false;
+                const limit = unit.per_turn_limit || 1;
+                return (unit.used_this_turn || 0) < limit;
+            }
+
+            function canUseUltimate(unit) {
+                if (!unit || !unit.has_ultimate) return false;
+                if (unit.statuses?.['石化'] > 0 || unit.statuses?.['眩晕'] > 0) return false;
+                return !unit.ultimate_used;
+            }
+
+            function abilityLabel(unit, abilityType) {
+                if (abilityType === 'ultimate') return '绝技';
+                return unit?.per_turn_label || '回合技';
+            }
+
+            function useAbility(unit, abilityType) {
+                sendAction('use_ability', {
+                    instance_id: unit.instance_id,
+                    ability_type: abilityType
+                });
+                addLog(`${unit.name} 使用${abilityLabel(unit, abilityType)}`);
+            }
+
+            function learnSkill(card) {
+                if (!isMyTurn.value || gameState.value.phase !== 'main') return;
+                if (!canLearnSkill(card)) {
+                    addLog(`${card.name} ${missingCostText(learnCost(card))}`);
+                    return;
+                }
+                if (!mySkills.value.some(skill => !skill)) {
+                    skillReplaceRequest.value = { card, replaceId: '' };
+                    return;
+                }
+                sendLearnSkill(card, '');
+            }
+            function canLearnSkill(card) {
+                const hasEmptySkillSlot = mySkills.value.some(skill => !skill);
+                const canReplace = replaceableSkills.value.length > 0;
+                return !!card && (hasEmptySkillSlot || canReplace) && isMyTurn.value && gameState.value.phase === 'main' && canPayCost(learnCost(card));
+            }
+            function sendLearnSkill(card, replaceId) {
+                sendPaidAction('learn_skill', { instance_id: card.instance_id, replace_id: replaceId || '' }, learnCost(card), `学习 ${card.name}`, () => {
+                    addLog(replaceId ? `学习技能 ${card.name}，替代旧技能` : `学习技能 ${card.name}`);
+                    skillReplaceRequest.value = null;
+                });
+            }
+            function confirmSkillReplacement() {
+                if (!skillReplaceRequest.value?.card || !skillReplaceRequest.value.replaceId) return;
+                sendLearnSkill(skillReplaceRequest.value.card, skillReplaceRequest.value.replaceId);
+            }
+            function canPlayHandCard(card) {
+                if (!card || !isMyTurn.value || gameState.value.phase !== 'main') return false;
+                if (card.type === '技能') return false;
+                return canPayCost(playCost(card));
+            }
+            function endTurn() {
+                sendAction('end_turn', {});
+                selectedHandCard.value = null; selectedAttacker.value = null; selectedSkill.value = null; hoveredOpponentCell.value = null;
+                addLog('结束回合');
+            }
+
+            const guideKicker = computed(() => {
+                if (!gameState.value) return '连接';
+                if (gameState.value.phase === 'mulligan') return '起手';
+                if (showDefenseWindow.value) return '防御窗口';
+                if (showPendingAction.value) return '选择';
+                if (gameState.value.phase === 'game_over') return '终局';
+                return isMyTurn.value ? '你的回合' : '对手回合';
+            });
+
+            const waitingNotice = computed(() => {
+                if (!gameState.value) return '';
+                if (gameState.value.phase === 'mulligan' && mulliganSubmitted.value) return '等待对手确认起手...';
+                if (showPendingAction.value) return pendingAction.value?.prompt || '等待你完成选择...';
+                if (showDefenseWindow.value) return '对手施放法术，等待你选择防御方式。';
+                if (gameState.value.phase === 'defense_window' && gameState.value.pending_spell?.attacker === mySlot.value) return '等待对手选择防御或不防御...';
+                if (gameState.value.phase === 'main' && !isMyTurn.value) return '等待对手行动...';
+                return '';
+            });
+
+            const currentHint = computed(() => {
+                if (!gameState.value) return '等待游戏状态同步。';
+                if (gameState.value.phase === 'mulligan') return '查看起手牌，选择保留或全部重抽。';
+                if (showDefenseWindow.value) return '选择防御技能，或直接不防御。强化技能会叠加防御威力。';
+                if (showPendingAction.value) return pendingAction.value?.prompt || '请选择要处理的卡牌。';
+                if (gameState.value.phase === 'game_over') return '对局结束，可以返回大厅重新开局。';
+                if (!isMyTurn.value) return '等待对手行动。';
+                if (selectedHandCard.value) {
+                    const name = selectedHandCard.value.name;
+                    if (!canPayCost(selectedHandCard.value.elements_cost || {})) return `${name} 元素不足，先消耗竖置卡牌获得元素。`;
+                    if (selectedHandCard.value.type === '伙伴') return `选择己方空格召唤 ${name}。`;
+                    if (selectedHandCard.value.is_terrain) return `选择己方空格放置地形 ${name}。`;
+                    return `再次点击或右键使用 ${name}。`;
+                }
+                if (selectedAttacker.value) return `选择敌方前排目标，让 ${selectedAttacker.value.name} 攻击。`;
+                if (pendingExtraTargetCast.value && selectedSkill.value?.number === '3321001') return '选择闪电链的额外目标；也可以再次点击原目标跳过额外目标。';
+                if (selectedSkill.value) return `选择敌方目标施放 ${selectedSkill.value.name}。`;
+                return '消耗竖置卡牌获得元素，然后召唤、学习技能、施法或攻击。';
+            });
+
+            function addLog(msg) {
+                actionLog.value.unshift(`[${new Date().toLocaleTimeString()}] ${msg}`);
+                if (actionLog.value.length > 50) actionLog.value.pop();
+            }
+
+            async function postTestRoomTool(path, payload) {
+                const resp = await fetch(path, {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify(payload)
+                });
+                const data = await resp.json().catch(() => ({}));
+                if (!resp.ok) throw new Error(data.error || `HTTP ${resp.status}`);
+                return data;
+            }
+
+            async function testAddCard(zone) {
+                const cardNumber = testCardNumber.value.trim();
+                if (!cardNumber) {
+                    addLog('测试工具：请输入卡号');
+                    return;
+                }
+                try {
+                    await postTestRoomTool('/api/test-room/add-card', {
+                        room_id: roomID,
+                        player: mySlot.value,
+                        card_number: cardNumber,
+                        zone,
+                        count: 1
+                    });
+                    addLog(`测试工具：已添加 ${cardNumber} -> ${zone}`);
+                } catch (err) {
+                    addLog(`测试工具错误：${err.message}`);
+                }
+            }
+
+            async function testAddElements() {
+                const amount = Number(testElementAmount.value || 0);
+                if (!amount) {
+                    addLog('测试工具：元素调整值不能为 0');
+                    return;
+                }
+                try {
+                    await postTestRoomTool('/api/test-room/elements', {
+                        room_id: roomID,
+                        player: mySlot.value,
+                        elements: { [testElement.value]: amount },
+                        mode: 'add'
+                    });
+                    addLog(`测试工具：${elemFull(testElement.value)} ${amount > 0 ? '+' : ''}${amount}`);
+                } catch (err) {
+                    addLog(`测试工具错误：${err.message}`);
+                }
+            }
+
+            // WebSocket
+            function connect() {
+                const wsProto = location.protocol === 'https:' ? 'wss:' : 'ws:';
+                const wsUrl = `${wsProto}//${location.host}/ws?room=${encodeURIComponent(roomID)}&player_id=${encodeURIComponent(playerID)}&player_name=${encodeURIComponent(playerName)}&deck_code=${encodeURIComponent(deckCode)}`;
+                ws = new WebSocket(wsUrl);
+                ws.onopen = () => {
+                    connected.value = true;
+                    connectionStatus.value = '已连接';
+                    addLog('已连接');
+                    sendClientLog('info', 'websocket_open');
+                };
+                ws.onmessage = (e) => {
+                    try {
+                        handleMessage(JSON.parse(e.data));
+                    } catch (err) {
+                        sendClientLog('error', 'message_parse_or_handle_failed', { error: String(err), raw: e.data });
+                        throw err;
+                    }
+                };
+                ws.onclose = () => { connected.value = false; connectionStatus.value = '连接断开'; };
+                ws.onerror = () => {
+                    error.value = '连接错误';
+                    sendClientLog('error', 'websocket_error');
+                };
+            }
+
+            function handleMessage(msg) {
+                if (msg.type === 'joined') {
+                    mySlot.value = msg.data.slot;
+                    isTestRoom.value = !!msg.data.room?.test_mode;
+                    if (msg.data.reconnected) {
+                        mulliganSubmitted.value = true;
+                        addLog('重新连接成功');
+                    } else {
+                        addLog(`加入房间 #${msg.data.room_id}`);
+                    }
+                }
+                else if (msg.type === 'game_event') handleGameEvent(msg.event);
+                else if (msg.type === 'error') addLog(`错误: ${msg.message}`);
+            }
+
+            function handleGameEvent(evt) {
+                const d = evt.data;
+                switch (evt.type) {
+                    case 'state_sync': gameState.value = d; break;
+                    case 'game_start': addLog('游戏开始！'); break;
+                    case 'turn_start': addLog(`回合 ${d.turn_number} — 玩家${d.current_player+1}`); break;
+                    case 'spell_cast': addLog(`玩家${d.attacker+1} 施放 ${d.skill.name} 威力:${d.power}`); break;
+                    case 'spell_reaction': addLog(`${d.card?.name || '响应咒术'} 使法术威力变为 ${d.power}`); break;
+                    case 'defense_success': addLog('防御成功！'); break;
+                    case 'spell_hit': addLog(`法术命中 ${d.damage} 伤害`); break;
+                    case 'unit_attack': addLog(`${d.attacker.name} 攻击 ${d.damage} 伤害`); break;
+                    case 'unit_destroyed': addLog(`${d.card.name} 被摧毁`); break;
+                    case 'unit_returned': addLog(`${d.card.name} 返回手牌`); break;
+                    case 'game_over': addLog(`游戏结束 玩家${d.winner+1} 获胜`); break;
+                    case 'draw_card': addLog(`抽到 ${d.card.name}`); break;
+                    case 'effect_trigger':
+                        if (d.effect === 'charge') addLog(`充能+${d.amount}`);
+                        else if (d.effect === 'damage') addLog(`${d.source?.name} 造成${d.amount}伤害`);
+                        else if (d.effect === 'apply_status') addLog(`${d.target?.name} ${d.status}+${d.amount}`);
+                        else if (d.effect === 'gain_shield') addLog(`${d.source?.name} 获得护盾${d.amount}`);
+                        else if (d.effect === 'gain_stealth') addLog(`${d.source?.name} 获得隐蔽`);
+                        else if (d.effect === 'heal') addLog(`${d.target?.name} 回复${d.amount}生命`);
+                        else if (d.effect === 'skip_draw') addLog('跳过本回合抽牌');
+                        else if (d.effect === 'temp_modifier') addLog('获得临时效果');
+                        break;
+                    case 'ability_used': addLog(`${d.card.name} 使用${abilityLabel(d.card, d.ability)}`); break;
+                    case 'defense_attempt': addLog(`防御 威力${d.defense_power} vs ${d.attack_power}`); break;
+                    case 'pending_action': addLog(`等待选择: ${d.prompt}`); break;
+                    case 'discard': addLog(`弃置 ${d.card.name}`); break;
+                    case 'search_card': addLog(`检索 ${d.card.name}`); break;
+                    case 'place_terrain': addLog(`放置地形 ${d.card.name}`); break;
+                    case 'consume': addLog(`消耗 ${d.instance_id}`); break;
+                }
+            }
+
+            function onWindowError(evt) {
+                sendClientLog('error', 'window_error', {
+                    error: evt?.message || '',
+                    source: evt?.filename || '',
+                    line: evt?.lineno || 0,
+                    column: evt?.colno || 0,
+                    stack: evt?.error?.stack || ''
+                });
+            }
+
+            function onUnhandledRejection(evt) {
+                const reason = evt?.reason;
+                sendClientLog('error', 'unhandled_rejection', {
+                    error: String(reason),
+                    stack: reason?.stack || ''
+                });
+            }
+
+            onMounted(() => {
+                if (typeof window !== 'undefined') {
+                    window.addEventListener('error', onWindowError);
+                    window.addEventListener('unhandledrejection', onUnhandledRejection);
+                    window.__arcaneDebug = {
+                        gameState,
+                        mySlot,
+                        pendingAction,
+                        showPendingAction,
+                        isMyTurn,
+                        myHand,
+                        mySkills,
+                        hoverCard,
+                        pileView,
+                        paymentRequest,
+                        devourRequest,
+                        skillReplaceRequest,
+                        skillNeedsTarget,
+                        summonDevourRequirement,
+                        devourCandidates,
+                        selectedSkill,
+                        pendingExtraTargetCast,
+                        beginSummonDevour,
+                        showCardDetail,
+                        sendAction,
+                    };
+                }
+                if (roomID && playerID && deckCode) connect();
+            });
+            onUnmounted(() => {
+                if (typeof window !== 'undefined') {
+                    window.removeEventListener('error', onWindowError);
+                    window.removeEventListener('unhandledrejection', onUnhandledRejection);
+                }
+                if (ws) ws.close();
+            });
+
+            return {
+                connected, connectionStatus, error,
+                gameState, mySlot, roomID, mulliganSubmitted, detailCard, hoverCard, activePreviewCard,
+                selectedHandCard, selectedAttacker, selectedSkill, selectedBoostSkills, pileView, actionLog,
+                isTestRoom, testCardNumber, testElement, testElementAmount, ELEMENT_ORDER,
+                myState, opponent, myHand, opponentHandCards, mySkills, myEquipment, allMySkills,
+                isMyTurn, showDefenseWindow, myFrontRow, opponentFrontRow,
+                getCardImage, getElementIcon, getMyUnit, getOpponentUnit, getMyTerrain, getOpponentTerrain, elemFull, costHTML, hasCost, hasUseCost, hasGain, playCost, learnCost, entryCostLabel,
+                showCardDetail, previewCard, mulligan, selectHandCard, isConsumable, canSummonAt,
+                handleCellClick, canConsumeUnit, consumeCard,
+                handleUnitImageClick,
+                canAttackWith, selectAttacker, isAttackTarget,
+                abilityLabel,
+                canCastSkill, selectSkillToCast, canBoostWith, toggleBoostSkill, noDefend,
+                guideKicker, currentHint, waitingNotice, clearSelection, statusEntries,
+                hasActiveTargeting, isValidOpponentTarget, isSpellTarget, isFriendlySpellTarget, canUseMyCell,
+                canShowCostHint, missingCostText, skillUseCost, canLearnSkill, costLabel,
+                skillReplaceRequest, replaceableSkills, confirmSkillReplacement,
+                paymentRequest, paymentSelection, paymentElements, selectedPaymentTotal,
+                canAddPayment, addPayment, isPaymentSelectionValid, paymentRemainingText, confirmPayment, cancelPayment, totalCost,
+                devourRequest, devourSelection, devourSelectedLoad, devourSelectionMeetsRequirement,
+                devourCandidates, toggleDevourSelection, confirmDevourSelection, cancelDevourSelection,
+                canSubmitDefense,
+                testAddCard, testAddElements,
+                canPlayHandCard, canPayCost,
+                // Defense
+                defenseSelected, defenseBoostSelected, defenseOverexertSelected, availableDefenseSkills, availableReactionSkills, availableBoostSkills, defenseOverexertUnits,
+                totalDefensePower, totalDefenseCost, defenseAvailableElements, toggleDefenseSkill, toggleDefenseBoost, toggleDefenseOverexert, reactSpell, submitDefend,
+                hoverOpponentCell, clearHoverOpponentCell, isSpellAreaPreview,
+                // Pending action
+                pendingAction, showPendingAction, pendingSelected, togglePendingSelect, submitPendingAction,
+                isCounterPending, pendingOverexertUnits, pendingOverexertSelected, togglePendingOverexert,
+                isWaterDivinationPending, pendingOrderedCandidates, movePendingCandidate, togglePendingBottom, isPendingBottom,
+                zoneLabel,
+                openPileView, closePileView,
+                // Abilities
+                canUsePerTurn, canUseUltimate, useAbility, unitActionChips, skillActionChips, cardAvailabilityText,
+                learnSkill, endTurn,
+                // Context menu
+                contextMenu, showCardContextMenu, hideContextMenu, contextMenuAction
+            };
+        }
+    }).mount('#app');
+    </script>
+</body>
+</html>

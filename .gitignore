@@ -1,0 +1,15 @@
+# Binaries
+server/arcane-server
+server/server
+*.exe
+*.db
+tmp/
+server/logs/
+
+# OS
+.DS_Store
+
+# IDE
+.idea/
+.vscode/
+*.swp
